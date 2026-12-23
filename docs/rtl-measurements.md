@@ -1,0 +1,38 @@
+# Round-trip latency measurements
+
+All rows: Avid Mbox 3 Pro, Intel MacBook Air (13-inch, 2017), macOS 13 Ventura (OCLP), 44.1 kHz, loopback cable Out 1 -> In 1,
+Oblique RTL Utility alone (Pro Tools closed), November 2026. "Reported" is what the driver tells CoreAudio
+(2 x buffer + 1280 frames with the defaults). Values in samples; 44.1 samples = 1 ms.
+
+Settings columns: `tune.sh` = PREFILL QUEUE AHEAD SLACK (`-` = the version had no SLACK), input target = the read margin the
+input cursor is held at (`-` = no input controller yet).
+
+| # | Build | tune.sh | Input target | Buffer | Measured RTL | Reported | Notes |
+|---|---|---|---|---|---|---|---|
+| 1 | v0.3.0-beta.1 | 384 320 64 - (assumed defaults) | - | 512 | 3984 | 2304 | |
+| 2 | v0.3.0-beta.1 | 384 320 64 - | - | 64 | 3074 | 1408 | |
+| 3 | v0.3.0-beta.1 | 384 320 64 - | - | 128 | 1421 | 1536 | once; the next four were about 3000 |
+| 4 | v0.3.0-beta.1 | 384 320 64 - | - | 128 | 2973, 3076, 3103, 3263 | 1536 | output cursor about 1350 frames ahead of the daemon (DESIGN §35) |
+| 5 | output lead fix | 384 320 64 128 | - | 128 | 1553, 1609, 1640, 1740, 1769 | 1536 | grows between measurements (cursor drift) |
+| 6 | + input controller | 384 320 64 128 | 384 | 128 | 1927, 1934, 1935, 1936, 1936 | 1536 | stable within the session |
+| 7 | + input target 256 | 384 320 64 64 | 256 | 128 | 3206, 3207, 3204, 3205, 3206; later 3208, 3205, 3206 | 1536 | one input jump of about 1660 frames when the measurement started; margins normal (write about 300, read about 145) |
+| 8 | = v0.3.0-beta.2 | 384 320 64 128 (defaults) | 256 | 128 | 1426 | 1536 | after `tune.sh` with no arguments |
+| 9 | = v0.3.0-beta.2 | 384 320 64 128 (defaults) | 256 | 128 | 1522, 2006, 1630 | 1536 | after a daemon restart; the times of the three are not recorded |
+| 10 | = v0.3.0-beta.2 | 384 320 64 128 (defaults) | 256 | 128 | 1625, 1625, 1624 | 1536 | |
+
+What the rows show:
+
+- Within one session the value is steady (rows 6, 7, 10). Between sessions it moves by up to about 580 samples with the same settings
+  (rows 8 to 10: 1426 to 2006), and once by about 1600 (row 7, with SLACK 64; not repeated). The cause is not found.
+- Row 7 was not repeated with SLACK 64 after the defaults came back, so it is not known whether SLACK 64 or the session caused it.
+- Not measured with beta.2: buffer 64, 256 and 512; 48 / 88.2 / 96 kHz; long sessions; other Macs.
+
+For comparison, Avid's own driver on Windows 7 (third-party test, DESIGN §36): 225 samples at buffer 64, 356 at 128.
+
+## Adding a measurement
+
+Please open an issue with one row in this format, plus:
+
+- the output of `sudo build/m3_shm_check watch 30 | grep -E "frames per cycle|margin"` taken while RTL Utility measures,
+- `cat /var/db/mbox3d.conf` (no file = defaults),
+- how long after the daemon start (or Mac start) you measured, and whether anything else was playing.
