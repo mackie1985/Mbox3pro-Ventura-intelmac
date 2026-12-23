@@ -63,6 +63,66 @@ static void scale_for_rate(void) { g_prefill = g_prefill_base * M3_RATE_MULT(g_r
 static int g_auto_restarts;   /* restarts in a row that were made because the stream was unhealthy */
 static unsigned g_ahead = M3_TX_AHEAD_SLOTS;   /* send look-ahead in slots */
 static unsigned g_slack_base = M3_OUT_SLACK;   /* write slack of the plug-in's output cursor, frames at 44.1 / 48 kHz */
+static unsigned g_direct = 1;   /* 1: the library's IO thread reads and writes the shared rings itself (no pump, no prefill);
+                                   0: the older ring mode with the pump thread ("direct 0" in mbox3d.conf) */
+
+/* Direct mode. The callbacks run on the library's real-time IO thread: copies and atomics only. */
+static struct {
+    uint64_t cap_w;                      /* next capture frame index in the shared ring (IO thread only) */
+    uint64_t play_end;                   /* the shm frame after the last one taken (IO thread only) */
+    _Atomic uint64_t cap_ins_req;        /* frames of silence the session loop wants put into the capture ring */
+    _Atomic int64_t play_off;            /* shm playback frame = library playback position + this (timeline resyncs) */
+    _Atomic uint32_t peak;               /* peak |sample| of the playback audio since the session loop last took it */
+} g_dio;
+
+static void dio_reset(void)
+{
+    g_dio.cap_w = 0;
+    g_dio.play_end = 0;
+    atomic_store(&g_dio.cap_ins_req, 0);
+    atomic_store(&g_dio.play_off, 0);
+    atomic_store(&g_dio.peak, 0);
+}
+
+static void dio_play(void *ctx, uint64_t pos, int32_t *frames, unsigned n)
+{
+    m3_shm_header *h = ctx;
+    int32_t *play = m3_play_ring(h);
+    const unsigned mask = M3_RING_FRAMES - 1;
+    uint64_t p = pos + (uint64_t)atomic_load_explicit(&g_dio.play_off, memory_order_relaxed);
+    uint32_t pk = 0;
+    if (p > g_dio.play_end) {   /* a resync skipped frames: clear them, or they would play one ring lap later */
+        uint64_t k = p - g_dio.play_end;
+        if (k > M3_RING_FRAMES) k = M3_RING_FRAMES;
+        for (uint64_t i = 0; i < k; i++) memset(play + (size_t)((p - k + i) & mask) * M3_CHANNELS, 0, M3_CHANNELS * sizeof(int32_t));
+    }
+    g_dio.play_end = p + n;
+    for (unsigned i = 0; i < n; i++) {
+        int32_t *src = play + (size_t)((p + i) & mask) * M3_CHANNELS;
+        memcpy(frames + i * M3_CHANNELS, src, M3_CHANNELS * sizeof(int32_t));
+        memset(src, 0, M3_CHANNELS * sizeof(int32_t));   /* stale audio is never replayed */
+        for (unsigned c = 0; c < M3_CHANNELS; c++) { int32_t a = frames[i * M3_CHANNELS + c]; if (a < 0) a = -a; if ((uint32_t)a > pk) pk = (uint32_t)a; }
+    }
+    if (pk > atomic_load_explicit(&g_dio.peak, memory_order_relaxed)) atomic_store_explicit(&g_dio.peak, pk, memory_order_relaxed);
+    atomic_store_explicit(&h->play_pos, p + n, memory_order_release);
+}
+
+static void dio_capture(void *ctx, const int32_t *frames, unsigned n)
+{
+    m3_shm_header *h = ctx;
+    int32_t *cap = m3_cap_ring(h);
+    const unsigned mask = M3_RING_FRAMES - 1;
+    uint64_t w = g_dio.cap_w;
+    uint64_t ins = atomic_exchange_explicit(&g_dio.cap_ins_req, 0, memory_order_relaxed);
+    if (ins > M3_RING_FRAMES) ins = M3_RING_FRAMES;
+    for (uint64_t i = 0; i < ins; i++) memset(cap + (size_t)((w + i) & mask) * M3_CHANNELS, 0, M3_CHANNELS * sizeof(int32_t));
+    w += ins;
+    for (unsigned i = 0; i < n; i++)
+        memcpy(cap + (size_t)((w + i) & mask) * M3_CHANNELS, frames + i * M3_CHANNELS, M3_CHANNELS * sizeof(int32_t));
+    w += n;
+    g_dio.cap_w = w;
+    atomic_store_explicit(&h->cap_w, w, memory_order_release);
+}
 
 static void load_conf(void)
 {
@@ -74,6 +134,7 @@ static void load_conf(void)
         else if (!strcmp(key, "queue") && v >= 128 && v <= 4096) g_queue_base = v;
         else if (!strcmp(key, "ahead") && v >= 48 && v <= 480) g_ahead = v;
         else if (!strcmp(key, "slack") && v <= 2048) g_slack_base = v;
+        else if (!strcmp(key, "direct") && v <= 1) g_direct = v;
     }
     fclose(f);
 }
@@ -102,14 +163,11 @@ static void save_prior(double v)
 
 /* One streaming session. Returns when the device stops delivering audio or
  * on shutdown; the caller closes the device and retries. */
-static void run_session(mbox3 *m)
+/* a new timeline in the shared memory. Direct mode does this before mbox3_start, because the IO thread writes
+ * the rings from the moment audio flows, which is before mbox3_start returns. */
+static void session_reset(m3_shm_header *h)
 {
-    m3_shm_header *h = g_shm;
-    int32_t *cap = m3_cap_ring(h), *play = m3_play_ring(h);
-    const unsigned mask = M3_RING_FRAMES - 1;
-    int32_t buf[256 * M3_CHANNELS];
-
-    /* new timeline */
+    int32_t *play = m3_play_ring(h);
     atomic_store(&h->cap_w, 0);
     atomic_store(&h->play_pos, 0);
     memset(play, 0, M3_RING_BYTES);
@@ -121,6 +179,18 @@ static void run_session(mbox3 *m)
         atomic_store(&h->seed, id);
     }
     atomic_store(&h->max_pump_gap_us, 0);
+    atomic_store(&h->tl_valid, 0);
+    dio_reset();
+}
+
+static void run_session(mbox3 *m)
+{
+    m3_shm_header *h = g_shm;
+    int32_t *cap = m3_cap_ring(h), *play = m3_play_ring(h);
+    const unsigned mask = M3_RING_FRAMES - 1;
+    int32_t buf[256 * M3_CHANNELS];
+
+    if (!g_direct) session_reset(h);
     atomic_store(&h->state, M3_STATE_STREAMING);
 
     uint64_t cap_w = 0, last_frames = 0, cap_ins = 0, drops_seen = 0;   /* cap_ins: silence the daemon put into the capture ring */
@@ -163,7 +233,7 @@ static void run_session(mbox3 *m)
 
         /* device -> shared memory */
         size_t n;
-        while ((n = mbox3_read_frames(m, buf, 256)) > 0) {
+        while (!g_direct && (n = mbox3_read_frames(m, buf, 256)) > 0) {
             for (size_t i = 0; i < n; i++)
                 memcpy(cap + (size_t)((cap_w + i) & mask) * M3_CHANNELS, buf + i * M3_CHANNELS,
                        M3_CHANNELS * sizeof(int32_t));
@@ -173,7 +243,7 @@ static void run_session(mbox3 *m)
 
         mbox3_stats st;
         mbox3_get_stats(m, &st);
-        if (st.capture_overruns > drops_seen) {
+        if (!g_direct && st.capture_overruns > drops_seen) {
             /* Frames the library had to drop (its ring was full before the pump got to read it): they are device time
              * that never reached the shared ring. Count them as silence, or the capture timeline, and with it the
              * position the plug-in writes to, slips by that many frames for the rest of the session. */
@@ -280,6 +350,7 @@ static void run_session(mbox3 *m)
          * queue was empty count as elapsed time). Lib frame L belongs to shm
          * frame L - prefill. */
         uint64_t V = (uint64_t)st.playback_frames + 8ull * M3_RATE_MULT(g_rate) * st.playback_underruns;   /* a silent packet is 8 frames, 16 at 88.2 / 96 kHz */
+        if (g_direct) { V += (uint64_t)atomic_load(&g_dio.play_off); pushed = V; }   /* the shm frame the IO thread takes next */
         {   /* every 10 min: how fast do capture and playback time run against the host clock? */
             uint64_t tn = uptime_ns();
             uint64_t cnow = st.capture_frames + cap_ins;
@@ -312,18 +383,29 @@ static void run_session(mbox3 *m)
                         break;
                     }
                 }
+                if (g_direct) atomic_fetch_add(&g_dio.play_off, lag - c0);   /* the IO thread skips ahead; the plug-in re-places its cursor */
                 V += (uint64_t)(lag - c0);
+                if (g_direct) pushed = V;
             } else if (c0 - lag > (int64_t)(1024 * M3_RATE_MULT(g_rate))) {
                 /* capture time fell behind: packets were lost beyond what the data block counter can tell.
                  * Put silence into the capture ring so the timeline CoreAudio uses counts device time. */
                 uint64_t need = (uint64_t)(c0 - lag);
                 if (!resynced) fprintf(stderr, "mbox3d: capture fell behind by %llu frames, inserting silence (t=%llu ms, cap %llu+%llu, play %llu, under %u, late %u, dbc %u)\n", (unsigned long long)need, (unsigned long long)((uptime_ns() - session_start) / 1000000), (unsigned long long)st.capture_frames, (unsigned long long)cap_ins, (unsigned long long)st.playback_frames, (unsigned)st.playback_underruns, (unsigned)st.late_slots, (unsigned)st.capture_dbc_errors);
                 resynced = 1;
-                for (uint64_t i = 0; i < need; i++)
-                    memset(cap + (size_t)((cap_w + i) & mask) * M3_CHANNELS, 0, M3_CHANNELS * sizeof(int32_t));
-                cap_w += need; cap_ins += need;
-                atomic_store_explicit(&h->cap_w, cap_w, memory_order_release);
+                if (g_direct) {
+                    atomic_fetch_add(&g_dio.cap_ins_req, need);   /* the IO thread owns the ring: it puts the silence in */
+                    cap_ins += need;
+                } else {
+                    for (uint64_t i = 0; i < need; i++)
+                        memset(cap + (size_t)((cap_w + i) & mask) * M3_CHANNELS, 0, M3_CHANNELS * sizeof(int32_t));
+                    cap_w += need; cap_ins += need;
+                    atomic_store_explicit(&h->cap_w, cap_w, memory_order_release);
+                }
             } else resynced = 0;
+        }
+        if (g_direct) {
+            if (uptime_ns() - pk_t >= 250000000ull) { pk_t = uptime_ns(); atomic_store(&h->play_peak, atomic_exchange(&g_dio.peak, 0)); }
+            goto publish;
         }
         if (pushed < V && V - pushed > 4096) {
             /* A big gap (the silent packets the device sent before the first frames arrived: about 2000 packets, more
@@ -365,7 +447,7 @@ static void run_session(mbox3 *m)
         }
         atomic_store_explicit(&h->play_pos, pushed - g_prefill, memory_order_release);
         if (uptime_ns() - pk_t >= 250000000ull) { pk_t = uptime_ns(); atomic_store(&h->play_peak, pk); pk = 0; }
-
+    publish:
         atomic_store(&h->underruns, st.playback_underruns);
         atomic_store(&h->overruns, st.capture_overruns);
         atomic_store(&h->dbc_errors, st.capture_dbc_errors);
@@ -401,8 +483,11 @@ static void *pump_thread(void *arg)
         }
         {
             int extra = (int)g_prefill - (int)g_queue;
-            if (extra < 0) extra = 0;
+            if (extra < 0 || g_direct) extra = 0;
             atomic_store(&g_shm->out_lead_extra, (uint32_t)extra + g_slack_base * M3_RATE_MULT(g_rate));
+            /* what the plug-in reports: the prefill only exists in ring mode; the look-ahead part follows AHEAD */
+            uint32_t ol = (g_direct ? 0u : g_prefill) + (uint32_t)((g_ahead * 11u / 2u + 32u) * M3_RATE_MULT(g_rate));
+            atomic_store(&g_shm->out_latency, ol);
         }
         atomic_store(&g_shm->state, M3_STATE_STARTING);
         mbox3_config cfg = {0};
@@ -410,6 +495,13 @@ static void *pump_thread(void *arg)
         cfg.ring_frames = 16384 * M3_RATE_MULT(g_rate);   /* the same time span at 88.2 / 96 kHz: the pump starts reading about 0.35 s after the lock */
         cfg.prefill_frames = g_prefill;
         cfg.tx_ahead_slots = g_ahead;
+        if (g_direct) {
+            cfg.prefill_frames = 0;
+            cfg.direct_play = dio_play;
+            cfg.direct_capture = dio_capture;
+            cfg.direct_ctx = g_shm;
+            session_reset(g_shm);
+        }
         rc = mbox3_start(m, &cfg);
         if (rc == MBOX3_OK) {
             fprintf(stderr, "mbox3d: streaming at %u Hz\n", g_rate);
@@ -461,7 +553,8 @@ int main(void)
     load_prior();
     load_conf();
     scale_for_rate();
-    fprintf(stderr, "mbox3d: prefill %u frames, queue %u frames, send look-ahead %u slots, write slack %u frames\n", g_prefill, g_queue, g_ahead, g_slack_base);
+    if (g_direct) fprintf(stderr, "mbox3d: direct mode, send look-ahead %u slots, write slack %u frames\n", g_ahead, g_slack_base);
+    else fprintf(stderr, "mbox3d: ring mode, prefill %u frames, queue %u frames, send look-ahead %u slots, write slack %u frames\n", g_prefill, g_queue, g_ahead, g_slack_base);
     fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame\n", g_prior_nsf);
     signal(SIGTERM, SIG_IGN);       /* handled by the dispatch source below */
     signal(SIGINT, on_signal);

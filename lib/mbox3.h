@@ -63,6 +63,14 @@ enum {
     MBOX3_NO_MIXER_DEFAULTS = 1u << 0  /* do not write the default mixer (out n <- in n) */
 };
 
+/* Direct mode (optional): instead of the playback and capture rings, the IO thread calls these. play() is asked for
+ * the n frames that go into the next send slot; pos counts playback frames since audio started, silent slots that went
+ * out unfilled included, so it is the device's playback timeline. capture() gets the n frames of each received packet
+ * (silence in place of packets the data block counter shows as lost). Both run on the IO thread, which is real-time:
+ * they must not block, allocate or log. mbox3_write_frames() / mbox3_read_frames() are not used in this mode. */
+typedef void (*mbox3_play_fn)(void *ctx, uint64_t pos, int32_t *frames, unsigned n);
+typedef void (*mbox3_capture_fn)(void *ctx, const int32_t *frames, unsigned n);
+
 typedef struct {
     unsigned sample_rate;      /* 0 = 44100; 44100, 48000, 88200 and 96000 are supported, others are rejected */
     unsigned syt_latency;      /* presentation offset in bus cycles (125 us), 0 = 6; valid 2..10 */
@@ -74,6 +82,9 @@ typedef struct {
     unsigned tx_ahead_slots;   /* audio is put into a send slot this many slots (1 slot = 125 us) before it goes out;
                                   0 = 224 (28 ms). Valid 48..480. More survives longer IO thread stalls, and adds
                                   5.5 frames of output latency per slot. */
+    mbox3_play_fn direct_play;       /* both set = direct mode (prefill_frames is ignored), both NULL = rings */
+    mbox3_capture_fn direct_capture;
+    void *direct_ctx;
 } mbox3_config;
 
 typedef struct {

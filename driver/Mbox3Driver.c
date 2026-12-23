@@ -297,7 +297,13 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
     case kAudioStreamPropertyTerminalType:
         RET_VAL(UInt32, input ? kAudioStreamTerminalTypeLine : kAudioStreamTerminalTypeLine);
     case kAudioStreamPropertyStartingChannel: RET_VAL(UInt32, 1);
-    case kAudioStreamPropertyLatency: RET_VAL(UInt32, input ? M3_IN_LATENCY_FOR(atomic_load(&gRate)) : M3_OUT_LATENCY_FOR(atomic_load(&gRate)));
+    case kAudioStreamPropertyLatency: {
+        if (input) RET_VAL(UInt32, M3_IN_LATENCY_FOR(atomic_load(&gRate)));
+        /* the daemon says what its mode gives; without a daemon, the direct mode's value (the default) */
+        m3_shm_header *hl = gShm;
+        UInt32 ol = hl ? atomic_load_explicit(&hl->out_latency, memory_order_relaxed) : 0;
+        RET_VAL(UInt32, ol ? ol : M3_OUT_LATENCY_DIRECT_FOR(atomic_load(&gRate)));
+    }
     case kAudioStreamPropertyVirtualFormat:
     case kAudioStreamPropertyPhysicalFormat: { AudioStreamBasicDescription f = Format(); RET_BYTES(&f, sizeof(f)); }
     case kAudioStreamPropertyAvailableVirtualFormats:

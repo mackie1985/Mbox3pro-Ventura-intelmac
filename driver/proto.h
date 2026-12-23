@@ -21,9 +21,12 @@
  *           frames in order starting at index 0 (play_pos = next one) as the
  *           device clock advances, then zeroes them, so stale audio is never
  *           replayed. Frames the plug-in writes after the daemon has taken
- *           them are lost. The daemon keeps M3_PREFILL_FRAMES of silence
- *           queued, so a frame written at sample time T is audible about
- *           M3_OUT_LATENCY frames after T.
+ *           them are lost. In direct mode (the default since v0.3.0-beta.3)
+ *           the daemon's IO thread takes each frame when it fills the send
+ *           slot for it, about the send look-ahead before it goes out; in the
+ *           older ring mode ("direct 0" in mbox3d.conf) a pump thread keeps
+ *           M3_PREFILL_FRAMES of silence queued in front. out_latency says
+ *           how far after T a frame written at sample time T is audible.
  */
 #ifndef MBOX3_PROTO_H
 #define MBOX3_PROTO_H
@@ -34,7 +37,7 @@
 
 #define M3_SERVICE "com.mbox3pro.driver.daemon"
 #define M3_MAGIC 0x4d334452u            /* 'M3DR' */
-#define M3_VERSION 6u
+#define M3_VERSION 7u
 
 #define M3_CHANNELS 8
 #define M3_SAMPLE_RATE 44100            /* the default rate; 48000, 88200 and 96000 are the others (cur_rate / req_rate) */
@@ -52,6 +55,7 @@
 #define M3_TX_AHEAD_SLOTS 64u           /* send look-ahead in slots of 125 us (5.5 frames each) */
 #define M3_OUT_LATENCY_FOR(rate) (M3_PREFILL_FRAMES * M3_RATE_MULT(rate) + (rate) * 384u / 44100u)  /* 768 at 44100; the look-ahead part is 64 x 5.5 + about 32 frames of converters */
 #define M3_OUT_LATENCY M3_OUT_LATENCY_FOR(44100u)
+#define M3_OUT_LATENCY_DIRECT_FOR(rate) ((rate) * 384u / 44100u)  /* direct mode: no prefill, the look-ahead and the converters only */
 #define M3_IN_LATENCY_FOR(rate) (128u * M3_RATE_MULT(rate))
 #define M3_IN_LATENCY 128u
 /* Safety offsets (v0.2.0): output 192, input 192 (were 1024 / 512). An input safety of 96 gave noise on recording. */
@@ -115,8 +119,9 @@ typedef struct {
     _Atomic int64_t io_drift_frames;      /* the sum of those moves, frames (positive = CoreAudio's time ran ahead of the cursor) */
     _Atomic uint32_t wake_gap_max_us;     /* the largest gap since the watcher last reset it */
     _Atomic uint32_t wake_over5, wake_over10, wake_over20;   /* gaps longer than 5, 10, 20 ms (a 128 frame cycle is 2.9 ms) */
-    _Atomic uint32_t out_lead_extra;      /* written by the daemon: (prefill - queue) + write slack, frames for the running rate. The plug-in puts its output cursor
+    _Atomic uint32_t out_lead_extra;      /* written by the daemon: the write slack, plus (prefill - queue) in ring mode, frames for the running rate. The plug-in puts its output cursor
                                              frames-per-cycle + output safety offset + this ahead of play_pos whenever it (re)places the cursor */
+    _Atomic uint32_t out_latency;         /* written by the daemon: the output latency the plug-in reports for the running mode and rate, 0 = not known */
 } m3_shm_header;
 
 /* header, then cap[ring][channels], then play[ring][channels] (int32, 24 bit in the low bits) */
