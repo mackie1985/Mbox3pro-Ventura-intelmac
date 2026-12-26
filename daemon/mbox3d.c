@@ -89,7 +89,7 @@ static void dio_reset(void)
     atomic_store(&g_dio.peak, 0);
 }
 
-static _Atomic uint32_t g_brk_sent, g_zero_in_sound;   /* click hunt, see dio_play */
+static _Atomic uint32_t g_brk_sent, g_brk_sent_small, g_zero_in_sound;   /* click hunt, see dio_play */
 static void dio_play(void *ctx, uint64_t pos, int32_t *frames, unsigned n)
 {
     m3_shm_header *h = ctx;
@@ -111,9 +111,12 @@ static void dio_play(void *ctx, uint64_t pos, int32_t *frames, unsigned n)
     }
     {   /* click hunt: a break in what goes to the device (channel 1), and frames that were never written in the middle of sound */
         static m3_brk b;
+        m3_brk_tone(&b, g_rate);
         for (unsigned i = 0; i < n; i++) {
             int32_t v = frames[i * M3_CHANNELS];
-            if (m3_brk_feed(&b, (float)v / 8388608.0f)) atomic_fetch_add_explicit(&g_brk_sent, 1, memory_order_relaxed);
+            int k = m3_brk_feed(&b, (float)v / 8388608.0f);
+            if (k == 2) atomic_fetch_add_explicit(&g_brk_sent, 1, memory_order_relaxed);
+            if (k == 1) atomic_fetch_add_explicit(&g_brk_sent_small, 1, memory_order_relaxed);
             if (v == 0 && frames[i * M3_CHANNELS + 1] == 0 && b.peak > 0.01f) atomic_fetch_add_explicit(&g_zero_in_sound, 1, memory_order_relaxed);
         }
     }
@@ -490,14 +493,15 @@ static void run_session(mbox3 *m)
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
                         fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
-                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us) | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks: from CoreAudio +%u (at a cycle start %u), at plug-in joins +%u, sent to device +%u, empty frames in sound +%u\n",
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us) | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
                                 grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
                                 fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
                                 st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0,
                                 atomic_exchange(&h->io_busy_max_us, 0) / 1000.0, atomic_load(&h->io_busy_over1ms) - dg_busy1,
                                 atomic_load(&h->plug_wired) == 1 ? "locked" : atomic_load(&h->plug_wired) == 2 ? "touched" : "?",
-                                atomic_exchange(&h->brk_from_ca, 0), atomic_exchange(&h->brk_from_ca_at_join, 0), atomic_exchange(&h->brk_written, 0),
-                                atomic_exchange(&g_brk_sent, 0), atomic_exchange(&g_zero_in_sound, 0));
+                                atomic_exchange(&h->brk_from_ca, 0), atomic_exchange(&h->brk_from_ca_small, 0), atomic_exchange(&h->brk_from_ca_at_join, 0),
+                                atomic_exchange(&h->brk_written, 0), atomic_exchange(&h->brk_written_small, 0),
+                                atomic_exchange(&g_brk_sent, 0), atomic_exchange(&g_brk_sent_small, 0), atomic_exchange(&g_zero_in_sound, 0));
                         dg_step_max = 0; dg_step_raw_max = 0;
                     }
                 }

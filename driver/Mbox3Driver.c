@@ -696,11 +696,13 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
         }
         {   /* click hunt: a break in what CoreAudio handed over (channel 1) */
             static m3_brk bCA;
-            for (UInt32 i = 0; i < frames; i++)
-                if (m3_brk_feed(&bCA, buf[(size_t)i * M3_CHANNELS])) {
-                    atomic_fetch_add_explicit(&h->brk_from_ca, 1, memory_order_relaxed);
-                    if (i == 0) atomic_fetch_add_explicit(&h->brk_from_ca_at_join, 1, memory_order_relaxed);
-                }
+            m3_brk_tone(&bCA, atomic_load(&gRate));
+            for (UInt32 i = 0; i < frames; i++) {
+                int k = m3_brk_feed(&bCA, buf[(size_t)i * M3_CHANNELS]);
+                if (k == 2) atomic_fetch_add_explicit(&h->brk_from_ca, 1, memory_order_relaxed);
+                if (k == 1) atomic_fetch_add_explicit(&h->brk_from_ca_small, 1, memory_order_relaxed);
+                if (k && i == 0) atomic_fetch_add_explicit(&h->brk_from_ca_at_join, 1, memory_order_relaxed);
+            }
         }
         int32_t *play = m3_play_ring(h);
         const int64_t cursorBefore = gOutNext;
@@ -817,13 +819,15 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
                 s[c] = (int32_t)v;
             }
         }
-        {   /* click hunt: a break in what the plug-in wrote, at the join to its previous block (contiguous writes only) */
+        {   /* click hunt: breaks in what the plug-in wrote, whole blocks, across contiguous writes */
             static m3_brk bW; static int64_t wEnd = NO_CURSOR;
+            m3_brk_tone(&bW, atomic_load(&gRate));
             if (t0 != wEnd) bW.have = 0;
-            for (UInt32 i = 0; i < nOut && i < 4; i++)
-                if (m3_brk_feed(&bW, src[(size_t)i * M3_CHANNELS])) atomic_fetch_add_explicit(&h->brk_written, 1, memory_order_relaxed);
-            /* keep the last two samples of the block for the next join */
-            if (nOut >= 2) { bW.x2 = src[(size_t)(nOut - 2) * M3_CHANNELS]; bW.x1 = src[(size_t)(nOut - 1) * M3_CHANNELS]; bW.have = 2; }
+            for (UInt32 i = 0; i < nOut; i++) {
+                int k = m3_brk_feed(&bW, src[(size_t)i * M3_CHANNELS]);
+                if (k == 2) atomic_fetch_add_explicit(&h->brk_written, 1, memory_order_relaxed);
+                if (k == 1) atomic_fetch_add_explicit(&h->brk_written_small, 1, memory_order_relaxed);
+            }
             wEnd = t0 + (int64_t)nOut;
         }
         if (peak > atomic_load_explicit(&h->plug_out_peak, memory_order_relaxed)) atomic_store_explicit(&h->plug_out_peak, peak, memory_order_relaxed);

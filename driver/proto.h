@@ -30,6 +30,7 @@
  */
 #ifndef MBOX3_PROTO_H
 #define MBOX3_PROTO_H
+#include <math.h>
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -37,7 +38,7 @@
 
 #define M3_SERVICE "com.mbox3pro.driver.daemon"
 #define M3_MAGIC 0x4d334452u            /* 'M3DR' */
-#define M3_VERSION 9u
+#define M3_VERSION 10u
 
 #define M3_CHANNELS 8
 #define M3_SAMPLE_RATE 44100            /* the default rate; 48000, 88200 and 96000 are the others (cur_rate / req_rate) */
@@ -129,21 +130,25 @@ typedef struct {
     _Atomic uint32_t brk_from_ca;         /* plug-in: in the audio CoreAudio handed over, across its cycles */
     _Atomic uint32_t brk_written;         /* plug-in: in what the plug-in wrote, at its own cycle joins */
     _Atomic uint32_t brk_from_ca_at_join; /* plug-in: of brk_from_ca, how many fell on the first frame of a CoreAudio cycle */
+    _Atomic uint32_t brk_from_ca_small;   /* plug-in: small breaks (a frame dropped or repeated) in CoreAudio's audio */
+    _Atomic uint32_t brk_written_small;   /* plug-in: small breaks in what the plug-in wrote (whole blocks, stretched ones too) */
 } m3_shm_header;
 
-/* A click detector for a test tone: in a smooth signal (a sine well below a few kHz) the second difference
- * x[n] - 2 x[n-1] + x[n-2] is tiny next to the level; a dropped, repeated or zeroed stretch makes it as big as the level.
- * Feed samples (full scale 1.0); returns 1 at a break. Music has real transients, so this counts only with a tone. */
-typedef struct { float x1, x2; float peak; unsigned have, quiet; } m3_brk;
+/* A click detector for the 440 Hz test tone: a sine of frequency w obeys x[n] = 2 cos(w) x[n-1] - x[n-2] exactly, so the
+ * residual is only rounding noise; a dropped or repeated frame (even one) makes it a few percent of the level, a gap or a
+ * jump makes it as big as the level. Feed samples (full scale 1.0); returns 0, 1 (a small break, 1..25 % of the level)
+ * or 2 (a big one). Anything but the tone (music, other frequencies) counts all the time, so read it only with the tone. */
+typedef struct { float x1, x2; float peak; float c; unsigned have, quiet; } m3_brk;
+static inline void m3_brk_tone(m3_brk *b, unsigned rate) { b->c = 2.0f * (float)cos(2.0 * 3.14159265358979 * 440.0 / (double)rate); }
 static inline int m3_brk_feed(m3_brk *b, float x)
 {
     float a = x < 0 ? -x : x;
     int hit = 0;
     if (b->have >= 2) {
-        float r = x - 2.0f * b->x1 + b->x2;
+        float r = x - b->c * b->x1 + b->x2;
         if (r < 0) r = -r;
         if (b->quiet) b->quiet--;
-        else if (b->peak > 0.01f && r > 0.25f * b->peak) { hit = 1; b->quiet = 64; }
+        else if (b->peak > 0.01f && r > 0.01f * b->peak) { hit = r > 0.25f * b->peak ? 2 : 1; b->quiet = 64; }
     } else b->have++;
     b->peak = a > b->peak ? a : b->peak * 0.99998f;
     b->x2 = b->x1; b->x1 = x;

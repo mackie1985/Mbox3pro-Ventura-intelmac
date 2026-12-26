@@ -703,3 +703,7 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 ## 43. Locating a click with a test tone (v0.3.0-beta.3-diag3, test build)
 
 - fix5 still clicks at 64 with no HAL overload logged and the plug-in's calls under 0.1 ms. To see where a click enters, the same break detector (second difference against the level, for a smooth tone) runs at three points on channel 1: the audio CoreAudio hands the plug-in, the joins between the plug-in's own written blocks, and what the daemon sends to the device (plus frames never written in the middle of sound). The diagnostic line shows the three counts. Shared-memory version 9.
+
+## 44. A finer click detector for the test tone (v0.3.0-beta.3-diag4, test build)
+
+- diag3 with the 440 Hz tone (it ran at a 512 buffer): clicks about once a second, but no big break at any of the three points. The detector now predicts the tone exactly (x[n] = 2 cos(w) x[n-1] - x[n-2]), so a single dropped or repeated frame counts as a small break; big and small breaks are shown apart. Shared-memory version 10.
