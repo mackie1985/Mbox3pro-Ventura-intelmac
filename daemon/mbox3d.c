@@ -84,7 +84,7 @@ static unsigned g_tl_nominal = 1;
  * "ztsperiod N" frames between zero timestamps (power of two, 1024..65536; default 16384, 2048 up to fix7),
  * "ztsmode N" 0 = our timeline at the device's measured rate (as up to fix6), 1 = our timeline at the nominal rate (fix7),
  * 2 = the host clock at the nominal rate from the start of IO, as virtual devices do (default). */
-static unsigned g_zts_period = 2048, g_zts_mode = 1;   /* fix9: back to fix7's way by default; the others stay selectable */
+static unsigned g_zts_period = 16384, g_zts_mode = 1;   /* fix10: period 16384 (fix9: 2048); the others stay selectable */
 /* What the plug-in tells CoreAudio about the clock (fix9): "clockalgo N" 0 = simple IIR (default), 1 = raw,
  * 2 = 12-point moving average; "clockstable N" 1 = stable (default), 0 = not stable. */
 static unsigned g_clock_algo = 0, g_clock_stable = 1;

@@ -706,3 +706,8 @@ Pro Tools の H/W バッファを 128 にすると、約 30 秒周期で歪み�
 
 - ASFireWire(Apache-2.0、AudioDriverKit)とコードの上で見比べた。ASFireWire は時計が安定していると申告し、タイムスタンプを simple IIR でならすよう CoreAudio に頼んでいる。このプラグインはどちらのプロパティも返していなかったので、CoreAudio は時計が不安定だと見なすしかなかった。ちょうど 4 フレームの飛びは、信用できない時計に何度も合わせ直している様子と合う。これは仮説。
 - 変更: デバイスが kAudioDevicePropertyClockIsStable = 1 と kAudioDevicePropertyClockAlgorithm = simple IIR を返す。タイムスタンプの既定は音が出ていた fix7 のやり方(ztsmode 1、ztsperiod 2048)に戻す。fix8 で音が出なかったときは Mbox がバスから消えていたので、fix8 の既定は聞けていない。どれも /var/db/mbox3d.conf で選べ、デーモンの次の起動で反映する: "clockalgo N"(0 simple IIR、1 raw、2 12 点平均)、"clockstable N"(1/0)、"ztsmode N"、"ztsperiod N"。共有メモリのバージョンは 14。
+
+## 51. IO を始めるたびにタイムスタンプのシードを変える(v0.3.0-beta.3-fix10、試験ビルド)
+
+- fix9 で YouTube: 4 フレームの飛びはなくなったが、映像と音がずれ、1 分ほどで再生が止まった(clockstable 0 でも同じ)。IO を始めた直後の周期で、CoreAudio は機器のフレームあたりティックを 22,676 ではなく 64,696,788 や 489,874,441 と報告し(2048 フレームの 1 周期に 132 秒や 1003 秒かかった計算)、CoreAudio の今の時刻はこちらと最大 42,900 フレーム(約 1 秒)ずれていた。シードは IO の回をまたいで同じままで、GetZeroTimeStamp はいきなり今の時刻へ飛んでいたので、CoreAudio は新しい最初のタイムスタンプを「前のもの + 1 周期」と読み、何分も遅れたことになっていた。出力を止めたり始めたりするブラウザ(一時停止、読み込み待ち)は毎回これに当たる。
+- 変更: IO を始めるたび(と周期を変えたとき)にシードを変える。同じシードの中では、タイムスタンプを 1 周期ずつ進め、飛ばしも戻しもしない(AudioServerPlugIn.h の説明と Apple のサンプルのとおり)。周期の既定は 16384 フレームで、いちばん大きい IO バッファ(4096)以上にし、毎周期の呼び出しが 1 周期遅れることがないようにする。"ztsperiod"、"ztsmode"、"clockalgo"、"clockstable" は mbox3d.conf にそのまま残す。

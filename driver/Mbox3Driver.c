@@ -29,7 +29,7 @@
 #define kInStreamID 3
 #define kOutStreamID 4
 
-#define kZeroPeriodDefault 2048u    /* "ztsperiod" in mbox3d.conf changes it (16384 is what Apple's sample plug-in uses) */
+#define kZeroPeriodDefault 16384u   /* as in Apple's sample plug-in: at least the largest IO buffer (4096); "ztsperiod" in mbox3d.conf changes it */
 static _Atomic UInt32 gPeriod = kZeroPeriodDefault;
 static UInt32 gPendingPeriod;
 /* what CoreAudio is told about the clock (v0.3.0-beta.3-fix9; before, neither property existed) */
@@ -566,7 +566,11 @@ static int ZtsLine(m3_shm_header *h, double *afr, double *ans, double *nsf, uint
             if (atomic_load(&h->tl_seq) != a) continue;
             double v; memcpy(&v, &bits, 8);
             *afr = (double)f; *ans = (double)n; *nsf = v;
-            *seed = atomic_load(&h->seed);
+            /* a new seed at every start of IO (gFallbackSeed counts them): CoreAudio otherwise keeps its clock estimate
+             * from the last time IO ran, and the first new timestamp, many periods later, reads as one period that took
+             * minutes (measured: device ticks per frame 64,696,788 and 489,874,441 instead of 22,676 at the start of
+             * playback, CoreAudio's time up to 42,900 frames off) */
+            *seed = ((uint64_t)atomic_load(&h->seed) << 24) ^ atomic_load(&gFallbackSeed);
             return 1;
         }
     }
@@ -579,7 +583,7 @@ static int ZtsLine(m3_shm_header *h, double *afr, double *ans, double *nsf, uint
     }
     /* our timeline not published yet: the daemon's smoothed offset at the nominal rate */
     *afr = 0.0; *ans = (double)atomic_load(&h->base_ns); *nsf = nominal;
-    *seed = atomic_load(&h->seed);
+    *seed = ((uint64_t)atomic_load(&h->seed) << 24) ^ atomic_load(&gFallbackSeed) ^ (1ull << 60);
     return 1;
 }
 
@@ -596,6 +600,14 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev
     uint64_t now = NsNow();
     double frames = afr + ((double)now - ans) / nsf;
     double k = floor(frames / P); if (k < 0) k = 0;
+    {   /* CoreAudio takes each new timestamp as the last one plus one period (AudioServerPlugIn.h), so hand them out one
+         * period at a time within one seed, never skipping or going back; a new seed starts from the present */
+        static double lastK = -1.0; static uint64_t lastSeed;
+        if (seed != lastSeed || lastK < 0.0) { lastSeed = seed; }
+        else if (k > lastK + 1.0) k = lastK + 1.0;
+        else if (k < lastK) k = lastK;
+        lastK = k;
+    }
     double hostNs = ans + (k * P - afr) * nsf;
     *outSample = k * P;
     *outHost = NsToTicks((uint64_t)hostNs);
