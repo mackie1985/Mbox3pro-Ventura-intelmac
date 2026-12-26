@@ -231,7 +231,7 @@ static void run_session(mbox3 *m)
     uint64_t dg_t = 0; unsigned dg_quiet = 0;
     uint32_t dg_under = 0, dg_late = 0, dg_lw = 0, dg_jumps = 0, dg_fix = 0, dg_gt128 = 0, dg_w10 = 0, dg_w20 = 0, dg_ahead = 0, dg_dbc = 0, dg_busy1 = 0;
     int64_t dg_fixfr = 0;
-    double dg_step_max = 0, dg_step_raw_max = 0, dg_steer_ppm_max = 0; uint32_t dg_wob = 0;   /* largest timeline step published / wanted since the last diag line, ns */
+    double dg_step_max = 0, dg_step_raw_max = 0, dg_steer_ppm_max = 0; uint32_t dg_wob = 0, dg_cskip = 0, dg_rec = 0;   /* largest timeline step published / wanted since the last diag line, ns */
     double pub_c = 0, pub_nsf = 0; int have_pub = 0;   /* the last published fit */
     uint32_t pk = 0; uint64_t pk_t = 0;   /* peak of the audio handed to the device, for the diagnostics */
     double base = 0;
@@ -516,19 +516,30 @@ static void run_session(mbox3 *m)
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
                         fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
-                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer max %.1f ppm, CoreAudio time off by a few frames +%u | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer max %.1f ppm, CoreAudio cycles not contiguous +%u (largest step %d fr), cycle counter skips +%u | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
                                 grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
                                 fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
-                                st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0, dg_steer_ppm_max, atomic_load(&h->io_wobble) - dg_wob,
+                                st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0, dg_steer_ppm_max, atomic_load(&h->ca_gap_cycles) - dg_wob, atomic_exchange(&h->ca_gap_max, 0), atomic_load(&h->ca_counter_skips) - dg_cskip,
                                 atomic_exchange(&h->io_busy_max_us, 0) / 1000.0, atomic_load(&h->io_busy_over1ms) - dg_busy1,
                                 atomic_load(&h->plug_wired) == 1 ? "locked" : atomic_load(&h->plug_wired) == 2 ? "touched" : "?",
                                 atomic_exchange(&h->brk_from_ca, 0), atomic_exchange(&h->brk_from_ca_small, 0), atomic_exchange(&h->brk_from_ca_at_join, 0),
                                 atomic_exchange(&h->brk_written, 0), atomic_exchange(&h->brk_written_small, 0),
                                 atomic_exchange(&g_brk_sent, 0), atomic_exchange(&g_brk_sent_small, 0), atomic_exchange(&g_zero_in_sound, 0));
                         dg_step_max = 0; dg_step_raw_max = 0; dg_steer_ppm_max = 0;
+                        {   /* the last few breaks found on the first frame of a CoreAudio cycle, with that cycle's timing */
+                            uint32_t rn = atomic_load_explicit(&h->brk_rec_n, memory_order_acquire), from = rn - dg_rec > 8 ? rn - 8 : dg_rec, shown = 0;
+                            for (uint32_t q = from; q < rn && shown < 4; q++, shown++) {
+                                const struct m3_brk_rec *r = &h->brk_rec[q % 8];
+                                fprintf(stderr, "mbox3d:   break at a cycle start: output time step %+.3f fr, ahead of now %d fr, frames %u (nominal %u), %.2f ms after the last cycle, "
+                                                "cycle counter +%u, ticks/frame device %.4f main %.4f, rate scalar %.6f, %lld fr after the last zero timestamp\n",
+                                        r->out_step / 1000.0, r->cur_lead, r->frames, r->nominal, r->gap_us / 1000.0, r->counter_step, r->dev_tpf, r->main_tpf, r->rate_scalar,
+                                        (long long)r->zts_sample_ago);
+                            }
+                            dg_rec = rn;
+                        }
                     }
                 }
-                dg_t = tn; dg_under = u; dg_late = l; dg_lw = lw; dg_jumps = j; dg_fix = fx; dg_fixfr = ffr; dg_gt128 = g128; dg_w10 = w10; dg_w20 = w20; dg_ahead = ah; dg_dbc = dbc; dg_busy1 = atomic_load(&h->io_busy_over1ms); dg_wob = atomic_load(&h->io_wobble);
+                dg_t = tn; dg_under = u; dg_late = l; dg_lw = lw; dg_jumps = j; dg_fix = fx; dg_fixfr = ffr; dg_gt128 = g128; dg_w10 = w10; dg_w20 = w20; dg_ahead = ah; dg_dbc = dbc; dg_busy1 = atomic_load(&h->io_busy_over1ms); dg_wob = atomic_load(&h->ca_gap_cycles); dg_cskip = atomic_load(&h->ca_counter_skips);
             }
         }
         atomic_store(&h->underruns, st.playback_underruns);

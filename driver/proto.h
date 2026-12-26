@@ -38,7 +38,7 @@
 
 #define M3_SERVICE "com.mbox3pro.driver.daemon"
 #define M3_MAGIC 0x4d334452u            /* 'M3DR' */
-#define M3_VERSION 10u
+#define M3_VERSION 11u
 
 #define M3_CHANNELS 8
 #define M3_SAMPLE_RATE 44100            /* the default rate; 48000, 88200 and 96000 are the others (cur_rate / req_rate) */
@@ -132,6 +132,22 @@ typedef struct {
     _Atomic uint32_t brk_from_ca_at_join; /* plug-in: of brk_from_ca, how many fell on the first frame of a CoreAudio cycle */
     _Atomic uint32_t brk_from_ca_small;   /* plug-in: small breaks (a frame dropped or repeated) in CoreAudio's audio */
     _Atomic uint32_t brk_written_small;   /* plug-in: small breaks in what the plug-in wrote (whole blocks, stretched ones too) */
+    /* CoreAudio's own output time, cycle to cycle: mOutputTime should start where the last cycle ended */
+    _Atomic uint32_t ca_gap_cycles;       /* plug-in: output cycles that did not start where the last one ended */
+    _Atomic int32_t ca_gap_max;           /* plug-in: the largest such step, frames (signed); the watcher resets it */
+    _Atomic uint32_t ca_counter_skips;    /* plug-in: output cycles whose IO cycle counter was not the last one + 1 */
+    /* plug-in: what CoreAudio's cycle looked like at a break found on the first frame of a cycle (the last 8) */
+    _Atomic uint32_t brk_rec_n;
+    struct m3_brk_rec {
+        int32_t out_step;                 /* mOutputTime minus where the last cycle ended, frames x 1000 */
+        int32_t cur_lead;                 /* mOutputTime minus mCurrentTime, frames */
+        uint32_t frames, nominal;         /* this cycle's frames and CoreAudio's nominal buffer size */
+        uint32_t gap_us;                  /* wall time since the last output cycle */
+        uint32_t counter_step;            /* IO cycle counter minus the last one */
+        double dev_tpf, main_tpf;         /* CoreAudio's device and main host ticks per frame for this cycle */
+        double rate_scalar;               /* mOutputTime.mRateScalar */
+        int64_t zts_sample_ago;           /* mOutputTime minus the sample time of the last zero timestamp the plug-in gave */
+    } brk_rec[8];
 } m3_shm_header;
 
 /* A click detector for the 440 Hz test tone: a sine of frequency w obeys x[n] = 2 cos(w) x[n-1] - x[n-2] exactly, so the

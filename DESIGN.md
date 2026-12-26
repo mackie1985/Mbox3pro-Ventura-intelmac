@@ -712,3 +712,8 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 
 - diag4 with the 440 Hz tone: every break was already in the audio CoreAudio handed the plug-in, and every one sat on the first frame of a CoreAudio cycle; the built-in output plays the same tone clean. The daemon refits the timeline once a second, and each refit stepped the published line by 5-40 us (one or two frames), which moves CoreAudio's sample time and cuts the client's audio at that cycle.
 - Change: a refit keeps the published line continuous at the newest point and bends its slope (at most 100 ppm) so it meets the fit after 10 s ("tlsteer N" s in mbox3d.conf, 0 = the old slew-limited steps). An error above 2 ms still steps at once. The diagnostic line shows the largest bend and how many CoreAudio cycles began a few frames off.
+
+## 46. CoreAudio's own cycle timing at a break (v0.3.0-beta.3-diag5, test build)
+
+- fix6 (timeline steps now 0 us) still clicks with the tone, about 3-4 breaks a second, all on the first frame of a CoreAudio cycle. fix6's "time off by a few frames" counter counted every cycle, because the cursor sits a lead away from CoreAudio's time on purpose; it is replaced.
+- Now counted: output cycles whose mOutputTime does not start where the last cycle ended (with the largest step), and IO cycle counter skips. At each break on a cycle start the plug-in records that cycle's output-time step, its lead over mCurrentTime, frames and nominal size, the wall time since the last cycle, the counter step, CoreAudio's device and main ticks per frame, the rate scalar and the distance from the last zero timestamp; the daemon prints up to four of them under the diagnostic line. Shared-memory version 11.

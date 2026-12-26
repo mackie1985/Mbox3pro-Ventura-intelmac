@@ -46,6 +46,7 @@ static _Atomic UInt32 gIOCount;
 #define NO_CURSOR INT64_MIN
 static int64_t gOutNext = NO_CURSOR;   /* next output frame to write (IO thread only) */
 static int64_t gInNext = NO_CURSOR;    /* next input frame to read (IO thread only) */
+static double gLastZtsSample;          /* the sample time of the last zero timestamp given (diagnostics) */
 /* resample buffers of the IO thread, at file scope so they can be locked in RAM before the first cycle */
 static float inBuf[(8192 + 8) * M3_CHANNELS];
 static float stretchBuf[(8192 + 4) * M3_CHANNELS];
@@ -548,6 +549,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev
     }
     *outSample = k * kZeroPeriod;
     *outHost = NsToTicks((uint64_t)hostNs);
+    gLastZtsSample = k * kZeroPeriod;
     *outSeed = seed;
     return 0;
 }
@@ -694,15 +696,40 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
                 });
             }
         }
-        {   /* click hunt: a break in what CoreAudio handed over (channel 1) */
+        {   /* click hunt: a break in what CoreAudio handed over (channel 1), and how CoreAudio's own cycle looked */
             static m3_brk bCA;
+            static double prevEnd = -1.0; static UInt64 prevCounter; static uint64_t prevNs;
+            const double ot = ci->mOutputTime.mSampleTime;
+            const double step = prevEnd >= 0.0 ? ot - prevEnd : 0.0;
+            const UInt64 cstep = prevEnd >= 0.0 ? ci->mIOCycleCounter - prevCounter : 1;
+            const uint64_t nowNs = NsNow();
+            if (prevEnd >= 0.0 && (step >= 0.5 || step <= -0.5)) {
+                atomic_fetch_add_explicit(&h->ca_gap_cycles, 1, memory_order_relaxed);
+                int32_t sv = (int32_t)llround(step), mv = atomic_load_explicit(&h->ca_gap_max, memory_order_relaxed);
+                if (abs(sv) > abs(mv)) atomic_store_explicit(&h->ca_gap_max, sv, memory_order_relaxed);
+            }
+            if (prevEnd >= 0.0 && cstep != 1) atomic_fetch_add_explicit(&h->ca_counter_skips, 1, memory_order_relaxed);
             m3_brk_tone(&bCA, atomic_load(&gRate));
             for (UInt32 i = 0; i < frames; i++) {
                 int k = m3_brk_feed(&bCA, buf[(size_t)i * M3_CHANNELS]);
                 if (k == 2) atomic_fetch_add_explicit(&h->brk_from_ca, 1, memory_order_relaxed);
                 if (k == 1) atomic_fetch_add_explicit(&h->brk_from_ca_small, 1, memory_order_relaxed);
-                if (k && i == 0) atomic_fetch_add_explicit(&h->brk_from_ca_at_join, 1, memory_order_relaxed);
+                if (k && i == 0) {
+                    atomic_fetch_add_explicit(&h->brk_from_ca_at_join, 1, memory_order_relaxed);
+                    uint32_t n = atomic_load_explicit(&h->brk_rec_n, memory_order_relaxed);
+                    struct m3_brk_rec *r = &h->brk_rec[n % 8];
+                    r->out_step = (int32_t)llround(step * 1000.0);
+                    r->cur_lead = (int32_t)llround(ot - ci->mCurrentTime.mSampleTime);
+                    r->frames = frames; r->nominal = ci->mNominalIOBufferFrameSize;
+                    r->gap_us = prevNs ? (uint32_t)((nowNs - prevNs) / 1000) : 0;
+                    r->counter_step = (uint32_t)cstep;
+                    r->dev_tpf = ci->mDeviceHostTicksPerFrame; r->main_tpf = ci->mMainHostTicksPerFrame;
+                    r->rate_scalar = ci->mOutputTime.mRateScalar;
+                    r->zts_sample_ago = (int64_t)llround(ot - gLastZtsSample);
+                    atomic_store_explicit(&h->brk_rec_n, n + 1, memory_order_release);
+                }
             }
+            prevEnd = ot + (double)frames; prevCounter = ci->mIOCycleCounter; prevNs = nowNs;
         }
         int32_t *play = m3_play_ring(h);
         const int64_t cursorBefore = gOutNext;
