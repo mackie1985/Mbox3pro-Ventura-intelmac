@@ -699,3 +699,7 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 
 - Seen on hardware at a 64-frame buffer (fix4): coreaudiod's debug log says "Overload due to the driver taking too long" and lists page faults on its IO thread, on runs of consecutive 4 KB pages. The built-in output at 64 does not click.
 - Change: the daemon locks the shared memory in RAM (mlock). The plug-in locks its mapping and its two resample buffers too and touches every page before audio starts; where coreaudiod refuses mlock, the touch still maps the pages in. The plug-in measures how long each of its IO calls holds CoreAudio's IO thread, and the diagnostic line shows the longest, the count over 1 ms and whether the memory is locked or only touched. Shared-memory version 8.
+
+## 43. Locating a click with a test tone (v0.3.0-beta.3-diag3, test build)
+
+- fix5 still clicks at 64 with no HAL overload logged and the plug-in's calls under 0.1 ms. To see where a click enters, the same break detector (second difference against the level, for a smooth tone) runs at three points on channel 1: the audio CoreAudio hands the plug-in, the joins between the plug-in's own written blocks, and what the daemon sends to the device (plus frames never written in the middle of sound). The diagnostic line shows the three counts. Shared-memory version 9.
