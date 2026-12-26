@@ -29,7 +29,10 @@
 #define kInStreamID 3
 #define kOutStreamID 4
 
-#define kZeroPeriod 2048u
+#define kZeroPeriodDefault 16384u   /* as in Apple's sample plug-in and other virtual devices; was 2048 up to fix7 */
+static _Atomic UInt32 gPeriod = kZeroPeriodDefault;
+static UInt32 gPendingPeriod;
+#define kChangePeriod 2ull
 #define kDeviceUID  "Mbox3ProDevice_UID"
 #define kModelUID   "Mbox3ProModel_UID"
 #define kDeviceName "Mbox 3 Pro"
@@ -169,6 +172,14 @@ static void Connect(void)
                 atomic_store(&h->plug_wired, w ? 1u : 2u);
                 gShm = h;                       /* an earlier mapping, if any, is leaked on purpose:
                                                    IO threads may still be using it */
+                {   /* the zero-timestamp period from mbox3d.conf: CoreAudio takes a new one only through a configuration change */
+                    UInt32 p = atomic_load(&h->zts_period);
+                    if (!p) p = kZeroPeriodDefault;
+                    if (p >= 1024 && p <= 65536 && !(p & (p - 1)) && p != atomic_load(&gPeriod) && gHost) {
+                        gPendingPeriod = p;
+                        gHost->RequestDeviceConfigurationChange(gHost, kDeviceID, kChangePeriod, NULL);
+                    }
+                }
                 gLastBeat = atomic_load(&h->heartbeat);
                 gLastBeatNs = NsNow();
                 gConn = c;
@@ -324,7 +335,7 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
         case kAudioDevicePropertyPreferredChannelsForStereo: {
             UInt32 ch[2] = { 1, 2 }; RET_LIST(ch, 2);
         }
-        case kAudioDevicePropertyZeroTimeStampPeriod: RET_VAL(UInt32, kZeroPeriod);
+        case kAudioDevicePropertyZeroTimeStampPeriod: RET_VAL(UInt32, atomic_load(&gPeriod));
         }
         return kAudioHardwareUnknownPropertyError;
     }
@@ -422,10 +433,16 @@ static OSStatus PerformChange(AudioServerPlugInDriverRef d, AudioObjectID o, UIn
         if (h) atomic_store(&h->req_rate, gPendingRate);   /* the daemon restarts the stream at this rate */
         gOutNext = NO_CURSOR; gInNext = NO_CURSOR;
     }
+    if (o == kDeviceID && a == kChangePeriod && gPendingPeriod) {
+        atomic_store(&gPeriod, gPendingPeriod);
+        gPendingPeriod = 0;
+        gOutNext = NO_CURSOR; gInNext = NO_CURSOR;
+        atomic_fetch_add(&gFallbackSeed, 1);
+    }
     return 0;
 }
 static OSStatus AbortChange(AudioServerPlugInDriverRef d, AudioObjectID o, UInt64 a, void *i)
-{ (void)d; (void)o; (void)a; (void)i; gPendingRate = 0; return 0; }
+{ (void)d; (void)o; (void)i; if (a == kChangePeriod) gPendingPeriod = 0; else gPendingRate = 0; return 0; }
 
 /* CoreAudio wants another nominal rate: the change is made while the device is stopped */
 static OSStatus RequestRate(double r)
@@ -515,68 +532,66 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 c
     return 0;
 }
 
+/* Where the zero timestamps come from (see zts_mode): our timeline (anchor frame, anchor ns, ns per frame), or the host
+ * clock from the start of IO at the nominal rate. Returns 0 when neither is there yet. */
+static int ZtsLine(m3_shm_header *h, double *afr, double *ans, double *nsf, uint64_t *seed)
+{
+    const double nominal = 1e9 / (double)atomic_load(&gRate);
+    uint32_t mode = h ? atomic_load(&h->zts_mode) : 2;
+    if (mode != 2 && h && atomic_load(&h->tl_valid)) {
+        for (int tries = 0; tries < 4; tries++) {
+            uint32_t a = atomic_load(&h->tl_seq);
+            if (a & 1) continue;
+            uint64_t f = atomic_load(&h->tl_anchor_frame), n = atomic_load(&h->tl_anchor_ns);
+            uint64_t bits = atomic_load(&h->tl_nsf_bits);
+            if (atomic_load(&h->tl_seq) != a) continue;
+            double v; memcpy(&v, &bits, 8);
+            *afr = (double)f; *ans = (double)n; *nsf = v;
+            *seed = atomic_load(&h->seed);
+            return 1;
+        }
+    }
+    if (mode == 2 || !h) {
+        uint64_t base = atomic_load(&gFallbackBase);
+        if (!base) { base = NsNow(); atomic_store(&gFallbackBase, base); }
+        *afr = 0.0; *ans = (double)base; *nsf = nominal;
+        *seed = (2ull << 32) ^ ((h ? (uint64_t)atomic_load(&h->seed) : 0) << 8) ^ atomic_load(&gFallbackSeed);
+        return 1;
+    }
+    /* our timeline not published yet: the daemon's smoothed offset at the nominal rate */
+    *afr = 0.0; *ans = (double)atomic_load(&h->base_ns); *nsf = nominal;
+    *seed = atomic_load(&h->seed);
+    return 1;
+}
+
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client,
                                  Float64 *outSample, UInt64 *outHost, UInt64 *outSeed)
 {
     (void)d; (void)client;
     if (dev != kDeviceID) return kAudioHardwareBadObjectError;
-    double nsf = 1e9 / (double)atomic_load(&gRate);
-    uint64_t base, seed;
-    int64_t afr = 0; uint64_t ans = 0; int fit = 0;
     m3_shm_header *h = LiveShm();
-    if (h) {
-        base = atomic_load(&h->base_ns);
-        seed = atomic_load(&h->seed);
-        if (atomic_load(&h->tl_valid)) {
-            for (int tries = 0; tries < 4; tries++) {
-                uint32_t a = atomic_load(&h->tl_seq);
-                if (a & 1) continue;
-                uint64_t f = atomic_load(&h->tl_anchor_frame), n = atomic_load(&h->tl_anchor_ns);
-                uint64_t bits = atomic_load(&h->tl_nsf_bits);
-                if (atomic_load(&h->tl_seq) != a) continue;
-                double v; memcpy(&v, &bits, 8);
-                afr = (int64_t)f; ans = n; nsf = v; fit = 1;
-                break;
-            }
-        }
-    } else {
-        base = atomic_load(&gFallbackBase);
-        if (!base) { base = NsNow(); atomic_store(&gFallbackBase, base); }
-        seed = (1ull << 32) | atomic_load(&gFallbackSeed);
-    }
+    double afr, ans, nsf; uint64_t seed;
+    ZtsLine(h, &afr, &ans, &nsf, &seed);
+    const double P = (double)atomic_load(&gPeriod);
+    if (h) atomic_store(&h->zts_period_used, (uint32_t)P);
     uint64_t now = NsNow();
-    double k, hostNs;
-    if (fit) {
-        double frames = (double)afr + ((double)now - (double)ans) / nsf;
-        k = floor(frames / kZeroPeriod); if (k < 0) k = 0;
-        hostNs = (double)ans + (k * kZeroPeriod - (double)afr) * nsf;
-    } else {
-        double frames = now > base ? (double)(now - base) / nsf : 0.0;
-        k = floor(frames / kZeroPeriod);
-        hostNs = (double)base + k * kZeroPeriod * nsf;
-    }
-    *outSample = k * kZeroPeriod;
+    double frames = afr + ((double)now - ans) / nsf;
+    double k = floor(frames / P); if (k < 0) k = 0;
+    double hostNs = ans + (k * P - afr) * nsf;
+    *outSample = k * P;
     *outHost = NsToTicks((uint64_t)hostNs);
-    gLastZtsSample = k * kZeroPeriod;
+    gLastZtsSample = k * P;
     *outSeed = seed;
     return 0;
 }
 
-/* diagnostics: the frame our published timeline puts at host time ns (what GetZeroTimeStamp works from); 0 if none */
+/* diagnostics: the frame the zero-timestamp line puts at host time ns */
 static int OurFrameAt(m3_shm_header *h, uint64_t ns, double *out)
 {
-    if (!h || !atomic_load(&h->tl_valid)) return 0;
-    for (int tries = 0; tries < 4; tries++) {
-        uint32_t a = atomic_load(&h->tl_seq);
-        if (a & 1) continue;
-        uint64_t f = atomic_load(&h->tl_anchor_frame), n = atomic_load(&h->tl_anchor_ns);
-        uint64_t bits = atomic_load(&h->tl_nsf_bits);
-        if (atomic_load(&h->tl_seq) != a) continue;
-        double v; memcpy(&v, &bits, 8);
-        *out = (double)f + ((double)ns - (double)n) / v;
-        return 1;
-    }
-    return 0;
+    double afr, ans, nsf; uint64_t seed;
+    if (!h || !ZtsLine(h, &afr, &ans, &nsf, &seed)) return 0;
+    *out = afr + ((double)ns - ans) / nsf;
+    return 1;
 }
 
 static OSStatus WillDoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op,

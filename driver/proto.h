@@ -38,7 +38,7 @@
 
 #define M3_SERVICE "com.mbox3pro.driver.daemon"
 #define M3_MAGIC 0x4d334452u            /* 'M3DR' */
-#define M3_VERSION 12u
+#define M3_VERSION 13u
 
 #define M3_CHANNELS 8
 #define M3_SAMPLE_RATE 44100            /* the default rate; 48000, 88200 and 96000 are the others (cur_rate / req_rate) */
@@ -153,6 +153,11 @@ typedef struct {
     } brk_rec[8];
     /* plug-in: CoreAudio's current sample time minus our timeline's at the same host time, frames x 1000, every output cycle */
     _Atomic int32_t hal_err_min, hal_err_max, hal_err_last;
+    /* written by the daemon from mbox3d.conf (v0.3.0-beta.3-fix8): how the plug-in makes CoreAudio's zero timestamps */
+    _Atomic uint32_t zts_period;          /* frames between zero timestamps (power of two, 1024..65536), 0 = the plug-in's default */
+    _Atomic uint32_t zts_mode;            /* 0: our timeline at the device's measured rate, 1: our timeline at the nominal rate,
+                                             2: the host clock at the nominal rate from the start of IO (no daemon timeline) */
+    _Atomic uint32_t zts_period_used;     /* plug-in: the period CoreAudio has */
 } m3_shm_header;
 
 /* A click detector for the 440 Hz test tone: a sine of frequency w obeys x[n] = 2 cos(w) x[n-1] - x[n-2] exactly, so the

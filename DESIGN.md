@@ -727,3 +727,7 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 
 - fix7 (nominal-rate timestamps) halved the breaks but did not end them: still exactly +4 frames in CoreAudio's output time at a cycle start. With the published line now a perfect nominal clock, the question is whether CoreAudio's own idea of the current sample time drifts away from it between the jumps.
 - Every output cycle the plug-in compares mCurrentTime's sample time with the sample time our timeline gives at mCurrentTime's host time; the diagnostic line shows the range and the last value, and each break line the value on the cycle before and on the break. Shared-memory version 12.
+
+## 49. Zero timestamps: period and source switchable (v0.3.0-beta.3-fix8, test build)
+
+- To stop one install per experiment, the zero timestamps can now be set in /var/db/mbox3d.conf and take effect at the next start of the daemon (sudo launchctl kickstart -k system/com.mbox3pro.driver.daemon): "ztsperiod N" frames between timestamps (power of two, 1024..65536; default 16384, as in Apple's sample plug-in and other virtual devices; 2048 up to fix7), and "ztsmode N": 0 = our timeline at the device's measured rate (up to fix6), 1 = our timeline at the nominal rate (fix7), 2 = the host clock at the nominal rate from the start of IO (default, the way virtual devices do it). The plug-in asks CoreAudio for a configuration change when the period differs. All diag5/diag6 counters stay; the diagnostic line shows the period and mode in use. Shared-memory version 13.

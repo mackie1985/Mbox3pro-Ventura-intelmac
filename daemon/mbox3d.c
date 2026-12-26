@@ -80,6 +80,11 @@ static unsigned g_tl_steer_s = 10;
  * the published line keeps the nominal slope and only stays continuous; the plug-in's cursors follow the device on their
  * own (drift loop and resampling), as they did already. "tlnominal 0" in mbox3d.conf brings back the measured rate. */
 static unsigned g_tl_nominal = 1;
+/* Zero timestamps (v0.3.0-beta.3-fix8), set in mbox3d.conf, applied at the next start of the daemon:
+ * "ztsperiod N" frames between zero timestamps (power of two, 1024..65536; default 16384, 2048 up to fix7),
+ * "ztsmode N" 0 = our timeline at the device's measured rate (as up to fix6), 1 = our timeline at the nominal rate (fix7),
+ * 2 = the host clock at the nominal rate from the start of IO, as virtual devices do (default). */
+static unsigned g_zts_period = 16384, g_zts_mode = 2;
 #define TL_STEER_MAX_PPM 100.0   /* the bend is at most this much of the rate */
 #define TL_STEP_AT_ONCE_NS 2000000.0
 static unsigned g_direct = 1;   /* 1: the library's IO thread reads and writes the shared rings itself (no pump, no prefill);
@@ -169,6 +174,8 @@ static void load_conf(void)
         else if (!strcmp(key, "tlslew") && v <= 100000) g_tl_slew_us = v;
         else if (!strcmp(key, "tlsteer") && v <= 600) g_tl_steer_s = v;
         else if (!strcmp(key, "tlnominal") && v <= 1) g_tl_nominal = v;
+        else if (!strcmp(key, "ztsperiod") && v >= 1024 && v <= 65536 && !(v & (v - 1))) g_zts_period = v;
+        else if (!strcmp(key, "ztsmode") && v <= 2) g_zts_mode = v;
     }
     fclose(f);
 }
@@ -530,11 +537,11 @@ static void run_session(mbox3 *m)
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
                         fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
-                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer (or device vs nominal) max %.1f ppm, CoreAudio cycles not contiguous +%u (largest step %d fr), cycle counter skips +%u | CoreAudio's clock minus ours %+.3f..%+.3f fr (last %+.3f) | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer (or device vs nominal) max %.1f ppm, CoreAudio cycles not contiguous +%u (largest step %d fr), cycle counter skips +%u | CoreAudio's clock minus ours %+.3f..%+.3f fr (last %+.3f), timestamp period %u mode %u | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
                                 grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
                                 fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
                                 st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0, dg_steer_ppm_max, atomic_load(&h->ca_gap_cycles) - dg_wob, atomic_exchange(&h->ca_gap_max, 0), atomic_load(&h->ca_counter_skips) - dg_cskip,
-                                atomic_exchange(&h->hal_err_min, INT32_MAX) / 1000.0, atomic_exchange(&h->hal_err_max, INT32_MIN) / 1000.0, atomic_load(&h->hal_err_last) / 1000.0,
+                                atomic_exchange(&h->hal_err_min, INT32_MAX) / 1000.0, atomic_exchange(&h->hal_err_max, INT32_MIN) / 1000.0, atomic_load(&h->hal_err_last) / 1000.0, atomic_load(&h->zts_period_used), atomic_load(&h->zts_mode),
                                 atomic_exchange(&h->io_busy_max_us, 0) / 1000.0, atomic_load(&h->io_busy_over1ms) - dg_busy1,
                                 atomic_load(&h->plug_wired) == 1 ? "locked" : atomic_load(&h->plug_wired) == 2 ? "touched" : "?",
                                 atomic_exchange(&h->brk_from_ca, 0), atomic_exchange(&h->brk_from_ca_small, 0), atomic_exchange(&h->brk_from_ca_at_join, 0),
@@ -667,7 +674,9 @@ int main(void)
     scale_for_rate();
     if (g_direct) fprintf(stderr, "mbox3d: direct mode, send look-ahead %u slots, write slack %u frames\n", g_ahead, g_slack_base);
     else fprintf(stderr, "mbox3d: ring mode, prefill %u frames, queue %u frames, send look-ahead %u slots, write slack %u frames\n", g_prefill, g_queue, g_ahead, g_slack_base);
-    fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame%s\n", g_prior_nsf, g_tl_nominal ? "; timestamps at the nominal rate" : "");
+    if (g_zts_mode < 2) g_tl_nominal = g_zts_mode;
+    fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame; CoreAudio timestamps: every %u frames, %s\n", g_prior_nsf, g_zts_period,
+            g_zts_mode == 0 ? "our timeline at the measured rate (ztsmode 0)" : g_zts_mode == 1 ? "our timeline at the nominal rate (ztsmode 1)" : "host clock at the nominal rate (ztsmode 2)");
     signal(SIGTERM, SIG_IGN);       /* handled by the dispatch source below */
     signal(SIGINT, on_signal);
 
@@ -687,6 +696,8 @@ int main(void)
     atomic_store(&g_shm->io_jump_max, 0);
     atomic_store(&g_shm->read_margin_min, INT32_MAX);
     atomic_store(&g_shm->hal_err_min, INT32_MAX);
+    atomic_store(&g_shm->zts_period, g_zts_period);
+    atomic_store(&g_shm->zts_mode, g_zts_mode);
     atomic_store(&g_shm->hal_err_max, INT32_MIN);
 
     xpc_connection_t listener = xpc_connection_create_mach_service(
