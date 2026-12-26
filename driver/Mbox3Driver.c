@@ -29,9 +29,12 @@
 #define kInStreamID 3
 #define kOutStreamID 4
 
-#define kZeroPeriodDefault 16384u   /* as in Apple's sample plug-in and other virtual devices; was 2048 up to fix7 */
+#define kZeroPeriodDefault 2048u    /* "ztsperiod" in mbox3d.conf changes it (16384 is what Apple's sample plug-in uses) */
 static _Atomic UInt32 gPeriod = kZeroPeriodDefault;
 static UInt32 gPendingPeriod;
+/* what CoreAudio is told about the clock (v0.3.0-beta.3-fix9; before, neither property existed) */
+static _Atomic UInt32 gClockAlgo = kAudioDeviceClockAlgorithmSimpleIIR;
+static _Atomic UInt32 gClockStable = 1;
 #define kChangePeriod 2ull
 #define kDeviceUID  "Mbox3ProDevice_UID"
 #define kModelUID   "Mbox3ProModel_UID"
@@ -172,6 +175,20 @@ static void Connect(void)
                 atomic_store(&h->plug_wired, w ? 1u : 2u);
                 gShm = h;                       /* an earlier mapping, if any, is leaked on purpose:
                                                    IO threads may still be using it */
+                {   /* the clock properties from mbox3d.conf: tell CoreAudio when they differ from what it has */
+                    UInt32 ca = atomic_load(&h->clock_algo);
+                    UInt32 algo = ca == 1 ? kAudioDeviceClockAlgorithmRaw : ca == 2 ? kAudioDeviceClockAlgorithmTwelvePtMovingWindowAverage
+                                                                           : kAudioDeviceClockAlgorithmSimpleIIR;
+                    UInt32 stable = atomic_load(&h->clock_unstable) ? 0 : 1;
+                    if ((algo != atomic_load(&gClockAlgo) || stable != atomic_load(&gClockStable)) && gHost) {
+                        atomic_store(&gClockAlgo, algo);
+                        atomic_store(&gClockStable, stable);
+                        AudioObjectPropertyAddress pa[2] = {
+                            { kAudioDevicePropertyClockAlgorithm, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+                            { kAudioDevicePropertyClockIsStable, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain } };
+                        gHost->PropertiesChanged(gHost, kDeviceID, 2, pa);
+                    }
+                }
                 {   /* the zero-timestamp period from mbox3d.conf: CoreAudio takes a new one only through a configuration change */
                     UInt32 p = atomic_load(&h->zts_period);
                     if (!p) p = kZeroPeriodDefault;
@@ -336,6 +353,8 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
             UInt32 ch[2] = { 1, 2 }; RET_LIST(ch, 2);
         }
         case kAudioDevicePropertyZeroTimeStampPeriod: RET_VAL(UInt32, atomic_load(&gPeriod));
+        case kAudioDevicePropertyClockIsStable: RET_VAL(UInt32, atomic_load(&gClockStable));
+        case kAudioDevicePropertyClockAlgorithm: RET_VAL(UInt32, atomic_load(&gClockAlgo));
         }
         return kAudioHardwareUnknownPropertyError;
     }

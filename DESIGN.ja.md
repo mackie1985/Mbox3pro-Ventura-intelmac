@@ -701,3 +701,8 @@ Pro Tools の H/W バッファを 128 にすると、約 30 秒周期で歪み�
 ## 49. ゼロタイムスタンプの間隔と出どころを切り替えられるようにする(v0.3.0-beta.3-fix8、試験ビルド)
 
 - 試すたびにインストールし直さなくて済むように、ゼロタイムスタンプを /var/db/mbox3d.conf で決め、デーモンの次の起動(sudo launchctl kickstart -k system/com.mbox3pro.driver.daemon)で反映する。"ztsperiod N" はタイムスタンプの間隔のフレーム数(2 のべき乗、1024〜65536。既定 16384 で、Apple のサンプルや他の仮想デバイスと同じ。fix7 までは 2048)。"ztsmode N" は 0 = 測った機器のレートの時刻線(fix6 まで)、1 = 標準レートの時刻線(fix7)、2 = IO 開始からのホストの時計を標準レートで(既定。仮想デバイスのやり方)。間隔が変わるときは、プラグインが CoreAudio に設定変更を頼む。diag5/diag6 の数はそのまま残し、記録の行に使っている間隔とモードを出す。共有メモリのバージョンは 13。
+
+## 50. CoreAudio に時計は安定していると伝え、ならし方を指定する(v0.3.0-beta.3-fix9、試験ビルド)
+
+- ASFireWire(Apache-2.0、AudioDriverKit)とコードの上で見比べた。ASFireWire は時計が安定していると申告し、タイムスタンプを simple IIR でならすよう CoreAudio に頼んでいる。このプラグインはどちらのプロパティも返していなかったので、CoreAudio は時計が不安定だと見なすしかなかった。ちょうど 4 フレームの飛びは、信用できない時計に何度も合わせ直している様子と合う。これは仮説。
+- 変更: デバイスが kAudioDevicePropertyClockIsStable = 1 と kAudioDevicePropertyClockAlgorithm = simple IIR を返す。タイムスタンプの既定は音が出ていた fix7 のやり方(ztsmode 1、ztsperiod 2048)に戻す。fix8 で音が出なかったときは Mbox がバスから消えていたので、fix8 の既定は聞けていない。どれも /var/db/mbox3d.conf で選べ、デーモンの次の起動で反映する: "clockalgo N"(0 simple IIR、1 raw、2 12 点平均)、"clockstable N"(1/0)、"ztsmode N"、"ztsperiod N"。共有メモリのバージョンは 14。

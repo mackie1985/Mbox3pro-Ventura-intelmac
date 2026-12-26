@@ -84,7 +84,10 @@ static unsigned g_tl_nominal = 1;
  * "ztsperiod N" frames between zero timestamps (power of two, 1024..65536; default 16384, 2048 up to fix7),
  * "ztsmode N" 0 = our timeline at the device's measured rate (as up to fix6), 1 = our timeline at the nominal rate (fix7),
  * 2 = the host clock at the nominal rate from the start of IO, as virtual devices do (default). */
-static unsigned g_zts_period = 16384, g_zts_mode = 2;
+static unsigned g_zts_period = 2048, g_zts_mode = 1;   /* fix9: back to fix7's way by default; the others stay selectable */
+/* What the plug-in tells CoreAudio about the clock (fix9): "clockalgo N" 0 = simple IIR (default), 1 = raw,
+ * 2 = 12-point moving average; "clockstable N" 1 = stable (default), 0 = not stable. */
+static unsigned g_clock_algo = 0, g_clock_stable = 1;
 #define TL_STEER_MAX_PPM 100.0   /* the bend is at most this much of the rate */
 #define TL_STEP_AT_ONCE_NS 2000000.0
 static unsigned g_direct = 1;   /* 1: the library's IO thread reads and writes the shared rings itself (no pump, no prefill);
@@ -176,6 +179,8 @@ static void load_conf(void)
         else if (!strcmp(key, "tlnominal") && v <= 1) g_tl_nominal = v;
         else if (!strcmp(key, "ztsperiod") && v >= 1024 && v <= 65536 && !(v & (v - 1))) g_zts_period = v;
         else if (!strcmp(key, "ztsmode") && v <= 2) g_zts_mode = v;
+        else if (!strcmp(key, "clockalgo") && v <= 2) g_clock_algo = v;
+        else if (!strcmp(key, "clockstable") && v <= 1) g_clock_stable = v;
     }
     fclose(f);
 }
@@ -677,6 +682,8 @@ int main(void)
     if (g_zts_mode < 2) g_tl_nominal = g_zts_mode;
     fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame; CoreAudio timestamps: every %u frames, %s\n", g_prior_nsf, g_zts_period,
             g_zts_mode == 0 ? "our timeline at the measured rate (ztsmode 0)" : g_zts_mode == 1 ? "our timeline at the nominal rate (ztsmode 1)" : "host clock at the nominal rate (ztsmode 2)");
+    fprintf(stderr, "mbox3d: clock told to CoreAudio: %s, %s\n", g_clock_stable ? "stable" : "not stable",
+            g_clock_algo == 1 ? "raw (clockalgo 1)" : g_clock_algo == 2 ? "12-point average (clockalgo 2)" : "simple IIR (clockalgo 0)");
     signal(SIGTERM, SIG_IGN);       /* handled by the dispatch source below */
     signal(SIGINT, on_signal);
 
@@ -698,6 +705,8 @@ int main(void)
     atomic_store(&g_shm->hal_err_min, INT32_MAX);
     atomic_store(&g_shm->zts_period, g_zts_period);
     atomic_store(&g_shm->zts_mode, g_zts_mode);
+    atomic_store(&g_shm->clock_algo, g_clock_algo);
+    atomic_store(&g_shm->clock_unstable, g_clock_stable ? 0u : 1u);
     atomic_store(&g_shm->hal_err_max, INT32_MIN);
 
     xpc_connection_t listener = xpc_connection_create_mach_service(
