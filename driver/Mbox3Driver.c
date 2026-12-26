@@ -63,31 +63,38 @@ static int Wire(void *p, size_t n)
 /* CoreAudio's cycle start times wobble by a few frames; placing each cycle at
  * its own time would repeat or drop a sample at every buffer boundary. Keep a
  * contiguous cursor instead and only follow CoreAudio on a real jump. */
-static int64_t Place(int64_t *cursor, double sampleTime, _Atomic UInt32 *jumps, _Atomic int32_t *jumpMax,
+static int64_t gOutOff = NO_CURSOR, gInOff = NO_CURSOR;   /* CoreAudio's time minus the cursor at the last cycle */
+/* The zero timestamps run at the nominal rate (v0.3.0-beta.3-fix7), the cursors at the device's: the two drift apart by
+ * tens of ppm, slowly. So a cycle counts as a real jump when (CoreAudio's time - cursor) changed by more than the tolerance
+ * since the last cycle, not when it is large. *off is NO_CURSOR right after the cursor was (re)placed. */
+static int64_t Place(int64_t *cursor, int64_t *off, double sampleTime, _Atomic UInt32 *jumps, _Atomic int32_t *jumpMax,
                      _Atomic UInt32 *wobble, _Atomic int32_t *wobbleMax, m3_shm_header *h)
 {
     int64_t t = (int64_t)floor(sampleTime + 0.5);
-    if (*cursor == NO_CURSOR) return t;
+    if (*cursor == NO_CURSOR) { *off = NO_CURSOR; return t; }
     int64_t d = t - *cursor;
-    if (d == 0) return t;
+    if (*off == NO_CURSOR) *off = d;
+    int64_t dd = d - *off;
     if (wobble && h) {
         atomic_fetch_add_explicit(&h->io_wobble_abs_sum, (uint64_t)llabs((long long)d), memory_order_relaxed);
         if (llabs((long long)d) > 128) atomic_fetch_add_explicit(&h->io_wobble_gt128, 1, memory_order_relaxed);
     }
-    if (llabs((long long)d) <= M3_JUMP_TOLERANCE_FOR(atomic_load(&gRate))) {
-        if (wobble) {
+    if (llabs((long long)dd) <= M3_JUMP_TOLERANCE_FOR(atomic_load(&gRate))) {
+        if (wobble && dd) {
             atomic_fetch_add_explicit(wobble, 1, memory_order_relaxed);
-            if (llabs((long long)d) > llabs((long long)atomic_load_explicit(wobbleMax, memory_order_relaxed)))
-                atomic_store_explicit(wobbleMax, (int32_t)d, memory_order_relaxed);
+            if (llabs((long long)dd) > llabs((long long)atomic_load_explicit(wobbleMax, memory_order_relaxed)))
+                atomic_store_explicit(wobbleMax, (int32_t)dd, memory_order_relaxed);
         }
+        *off = d;
         return *cursor;
     }
     atomic_fetch_add_explicit(jumps, 1, memory_order_relaxed);
     if (jumpMax) {
-        int64_t j = d > INT32_MAX ? INT32_MAX : d < INT32_MIN ? INT32_MIN : d;
+        int64_t j = dd > INT32_MAX ? INT32_MAX : dd < INT32_MIN ? INT32_MIN : dd;
         if (llabs((long long)j) > llabs((long long)atomic_load_explicit(jumpMax, memory_order_relaxed)))
             atomic_store_explicit(jumpMax, (int32_t)j, memory_order_relaxed);
     }
+    *off = NO_CURSOR;
     return t;
 }
 /* where the output cursor goes when it is (re)placed: just far enough ahead of the daemon's read position for this cycle's
@@ -611,7 +618,7 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
         if (!h) { memset(buf, 0, (size_t)frames * M3_CHANNELS * sizeof(float)); return 0; }
         const int32_t *cap = m3_cap_ring(h);
         const int64_t inBefore = gInNext;
-        int64_t t0 = Place(&gInNext, ci->mInputTime.mSampleTime, &h->in_jumps, NULL, NULL, NULL, NULL);
+        int64_t t0 = Place(&gInNext, &gInOff, ci->mInputTime.mSampleTime, &h->in_jumps, NULL, NULL, NULL, NULL);
         uint64_t w = atomic_load_explicit(&h->cap_w, memory_order_acquire);
         const float scale = 1.0f / 8388608.0f;
         /* The read cursor is contiguous, and the device delivers a few frames per second more than CoreAudio's cycles
@@ -734,7 +741,7 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
         int32_t *play = m3_play_ring(h);
         const int64_t cursorBefore = gOutNext;
         const int64_t tRaw = (int64_t)floor(ci->mOutputTime.mSampleTime + 0.5);
-        int64_t t0 = Place(&gOutNext, ci->mOutputTime.mSampleTime, &h->io_jumps, &h->io_jump_max,
+        int64_t t0 = Place(&gOutNext, &gOutOff, ci->mOutputTime.mSampleTime, &h->io_jumps, &h->io_jump_max,
                            &h->io_wobble, &h->io_wobble_max, h);
         uint64_t taken = atomic_load_explicit(&h->play_pos, memory_order_acquire);
         /* The cursor is contiguous, so a cycle that CoreAudio skipped (a late wake-up) moves CoreAudio's time ahead of
@@ -793,7 +800,7 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
             }
         }
         (void)tRaw;
-        if (rebased) { dSettle = 0; dEma = (double)(t0 - (int64_t)taken); dBase = dEma; stretchAcc = 0.0; }
+        if (rebased) { dSettle = 0; dEma = (double)(t0 - (int64_t)taken); dBase = dEma; stretchAcc = 0.0; gOutOff = NO_CURSOR; }
         /* CoreAudio's cycles come a little slower than the device consumes (about a tenth of a percent here), so the
          * cursor falls behind CoreAudio's time. Absorb that by writing one frame more now and then: a slow control loop
          * on the drift decides how many extra frames this cycle gets, and the block is resampled to that length. */

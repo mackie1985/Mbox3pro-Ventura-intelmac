@@ -74,6 +74,12 @@ static unsigned g_tl_slew_us = 50;
  * and its slope is bent so the line reaches the fit after this many seconds ("tlsteer N" in mbox3d.conf, 0 = the old
  * slew-limited steps). An error above 2 ms (a resync) still steps at once. */
 static unsigned g_tl_steer_s = 10;
+/* Nominal-rate timestamps (v0.3.0-beta.3-fix7): with the timeline at the device's measured rate (tens of ppm off the
+ * nominal one), CoreAudio still reckoned the device at exactly the nominal rate (device ticks per frame = 1e9 / rate) and
+ * moved its output time 4 frames ahead every second or two, which cut the app's audio there: a click on a pure tone. Now
+ * the published line keeps the nominal slope and only stays continuous; the plug-in's cursors follow the device on their
+ * own (drift loop and resampling), as they did already. "tlnominal 0" in mbox3d.conf brings back the measured rate. */
+static unsigned g_tl_nominal = 1;
 #define TL_STEER_MAX_PPM 100.0   /* the bend is at most this much of the rate */
 #define TL_STEP_AT_ONCE_NS 2000000.0
 static unsigned g_direct = 1;   /* 1: the library's IO thread reads and writes the shared rings itself (no pump, no prefill);
@@ -162,6 +168,7 @@ static void load_conf(void)
         else if (!strcmp(key, "direct") && v <= 1) g_direct = v;
         else if (!strcmp(key, "tlslew") && v <= 100000) g_tl_slew_us = v;
         else if (!strcmp(key, "tlsteer") && v <= 600) g_tl_steer_s = v;
+        else if (!strcmp(key, "tlnominal") && v <= 1) g_tl_nominal = v;
     }
     fclose(f);
 }
@@ -363,7 +370,7 @@ static void run_session(mbox3 *m)
                 qsort(rs, np, sizeof(double), cmp_double);
                 double c = rs[np / 2], x0 = xs[np - 1];
                 double fit_nsf = nsf;
-                if (have_pub) {
+                if (have_pub && !g_tl_nominal) {
                     double was = pub_c + pub_nsf * x0, want = c + nsf * x0, d = want - was, ad = d < 0 ? -d : d;
                     if (ad > dg_step_raw_max) dg_step_raw_max = ad;
                     if (g_tl_steer_s && ad <= TL_STEP_AT_ONCE_NS) {
@@ -382,6 +389,13 @@ static void run_session(mbox3 *m)
                         if (g_tl_slew_us && ad > lim && !(g_tl_steer_s && ad > TL_STEP_AT_ONCE_NS)) { want = was + (d < 0 ? -lim : lim); c = want - nsf * x0; ad = lim; }
                     }
                     if (ad > dg_step_max) dg_step_max = ad;
+                }
+                if (g_tl_nominal) {   /* see g_tl_nominal: the nominal slope, continuous at x0 */
+                    double was = have_pub ? pub_c + pub_nsf * x0 : c + fit_nsf * x0;
+                    nsf = NS_PER_FRAME;
+                    c = was - nsf * x0;
+                    double ppm = (fit_nsf / NS_PER_FRAME - 1.0) * 1e6, ap = ppm < 0 ? -ppm : ppm;
+                    if (ap > dg_steer_ppm_max) dg_steer_ppm_max = ap;   /* here: how far the device is from the nominal rate */
                 }
                 pub_c = c; pub_nsf = nsf; have_pub = 1;
                 uint32_t sq = atomic_load(&h->tl_seq);
@@ -516,7 +530,7 @@ static void run_session(mbox3 *m)
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
                         fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
-                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer max %.1f ppm, CoreAudio cycles not contiguous +%u (largest step %d fr), cycle counter skips +%u | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer (or device vs nominal) max %.1f ppm, CoreAudio cycles not contiguous +%u (largest step %d fr), cycle counter skips +%u | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
                                 grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
                                 fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
                                 st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0, dg_steer_ppm_max, atomic_load(&h->ca_gap_cycles) - dg_wob, atomic_exchange(&h->ca_gap_max, 0), atomic_load(&h->ca_counter_skips) - dg_cskip,
@@ -651,7 +665,7 @@ int main(void)
     scale_for_rate();
     if (g_direct) fprintf(stderr, "mbox3d: direct mode, send look-ahead %u slots, write slack %u frames\n", g_ahead, g_slack_base);
     else fprintf(stderr, "mbox3d: ring mode, prefill %u frames, queue %u frames, send look-ahead %u slots, write slack %u frames\n", g_prefill, g_queue, g_ahead, g_slack_base);
-    fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame\n", g_prior_nsf);
+    fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame%s\n", g_prior_nsf, g_tl_nominal ? "; timestamps at the nominal rate" : "");
     signal(SIGTERM, SIG_IGN);       /* handled by the dispatch source below */
     signal(SIGINT, on_signal);
 
