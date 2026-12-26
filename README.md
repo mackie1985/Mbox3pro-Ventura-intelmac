@@ -74,6 +74,13 @@ To build the package yourself (on any Mac with the command line tools; the packa
 make pkg                        # -> build/Mbox3pro-Ventura-intelmac-<version>.pkg
 ```
 
+GitHub also builds it for you. Every push, including a file uploaded or edited on github.com, runs the **Build** workflow
+on an Intel Mac runner: the unit tests, the Intel build and the universal package. When the run is green, open it on the
+[Actions page](https://github.com/mackie1985/Mbox3pro-Ventura-intelmac/actions) and download from **Artifacts**:
+`Mbox3-pkg` (the installer package) or `Mbox3-build` (the built files with `scripts/install.sh`, for
+`scripts/install.sh all` after unzipping). To publish a release, run **Actions > Release > Run workflow**; it creates a draft
+on the Releases page unless you untick *draft*.
+
 ## Build and install from the sources
 
 ```sh
