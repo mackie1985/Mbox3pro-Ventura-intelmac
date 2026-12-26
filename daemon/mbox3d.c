@@ -200,6 +200,10 @@ static void run_session(mbox3 *m)
     uint64_t b_under = 0, b_over = 0, b_late = 0;   /* counters 2 s after the start, the baseline for the 88.2 / 96 kHz start check */
     uint64_t resync_t[4] = {0}; unsigned resync_n = 0;
     uint64_t rt0 = 0, rc0 = 0, rp0 = 0;   /* for the periodic rate log */
+    /* diagnostics (click hunt): every 10 s, what grew since the last look; logged when a dropout counter grew, else once a minute */
+    uint64_t dg_t = 0; unsigned dg_quiet = 0;
+    uint32_t dg_under = 0, dg_late = 0, dg_lw = 0, dg_jumps = 0, dg_fix = 0, dg_gt128 = 0, dg_w10 = 0, dg_w20 = 0, dg_ahead = 0, dg_dbc = 0;
+    int64_t dg_fixfr = 0;
     uint32_t pk = 0; uint64_t pk_t = 0;   /* peak of the audio handed to the device, for the diagnostics */
     double base = 0;
     unsigned nbase = 0;
@@ -448,6 +452,28 @@ static void run_session(mbox3 *m)
         atomic_store_explicit(&h->play_pos, pushed - g_prefill, memory_order_release);
         if (uptime_ns() - pk_t >= 250000000ull) { pk_t = uptime_ns(); atomic_store(&h->play_peak, pk); pk = 0; }
     publish:
+        {   /* diagnostics: see dg_* above. Starts 10 s into the session, so the start-up silence is not counted. */
+            uint64_t tn = uptime_ns();
+            if (tn - session_start >= 10000000000ull && (!dg_t || tn - dg_t >= 10000000000ull)) {
+                uint32_t u = st.playback_underruns, l = st.late_slots, lw = atomic_load(&h->late_write_frames), j = atomic_load(&h->io_jumps);
+                uint32_t fx = atomic_load(&h->io_drift_fixes), g128 = atomic_load(&h->io_wobble_gt128);
+                uint32_t w10 = atomic_load(&h->wake_over10), w20 = atomic_load(&h->wake_over20), ah = atomic_load(&h->ahead_write_frames), dbc = st.capture_dbc_errors;
+                int64_t ffr = atomic_load(&h->io_drift_frames);
+                if (dg_t) {
+                    int grew = u != dg_under || l != dg_late || lw != dg_lw || j != dg_jumps || g128 != dg_gt128 || w10 != dg_w10 || ah != dg_ahead || dbc != dg_dbc;
+                    if (grew || ++dg_quiet >= 6) {
+                        dg_quiet = 0;
+                        int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
+                        fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u\n",
+                                grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
+                                fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
+                                st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last));
+                    }
+                }
+                dg_t = tn; dg_under = u; dg_late = l; dg_lw = lw; dg_jumps = j; dg_fix = fx; dg_fixfr = ffr; dg_gt128 = g128; dg_w10 = w10; dg_w20 = w20; dg_ahead = ah; dg_dbc = dbc;
+            }
+        }
         atomic_store(&h->underruns, st.playback_underruns);
         atomic_store(&h->overruns, st.capture_overruns);
         atomic_store(&h->dbc_errors, st.capture_dbc_errors);
