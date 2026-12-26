@@ -37,7 +37,7 @@
 
 #define M3_SERVICE "com.mbox3pro.driver.daemon"
 #define M3_MAGIC 0x4d334452u            /* 'M3DR' */
-#define M3_VERSION 7u
+#define M3_VERSION 8u
 
 #define M3_CHANNELS 8
 #define M3_SAMPLE_RATE 44100            /* the default rate; 48000, 88200 and 96000 are the others (cur_rate / req_rate) */
@@ -122,6 +122,9 @@ typedef struct {
     _Atomic uint32_t out_lead_extra;      /* written by the daemon: the write slack, plus (prefill - queue) in ring mode, frames for the running rate. The plug-in puts its output cursor
                                              frames-per-cycle + output safety offset + this ahead of play_pos whenever it (re)places the cursor */
     _Atomic uint32_t out_latency;         /* written by the daemon: the output latency the plug-in reports for the running mode and rate, 0 = not known */
+    _Atomic uint32_t io_busy_max_us;      /* plug-in: the longest one IO call (read or write) took, us; the watcher resets it */
+    _Atomic uint32_t io_busy_over1ms;     /* plug-in: IO calls that took longer than 1 ms */
+    _Atomic uint32_t plug_wired;          /* plug-in: 1 = its mapping of the shared memory is locked in RAM, 2 = touched only (mlock refused) */
 } m3_shm_header;
 
 /* header, then cap[ring][channels], then play[ring][channels] (int32, 24 bit in the low bits) */

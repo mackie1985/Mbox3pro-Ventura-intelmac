@@ -19,6 +19,7 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <xpc/xpc.h>
 #include "proto.h"
@@ -45,6 +46,18 @@ static _Atomic UInt32 gIOCount;
 #define NO_CURSOR INT64_MIN
 static int64_t gOutNext = NO_CURSOR;   /* next output frame to write (IO thread only) */
 static int64_t gInNext = NO_CURSOR;    /* next input frame to read (IO thread only) */
+/* resample buffers of the IO thread, at file scope so they can be locked in RAM before the first cycle */
+static float inBuf[(8192 + 8) * M3_CHANNELS];
+static float stretchBuf[(8192 + 4) * M3_CHANNELS];
+
+/* CoreAudio's overload report showed its IO thread taking page faults on runs of consecutive pages: keep everything the IO
+ * path touches resident. mlock may be refused inside coreaudiod; touching every page still maps it in before audio starts. */
+static int Wire(void *p, size_t n)
+{
+    int ok = mlock(p, n) == 0;
+    for (size_t o = 0; o < n; o += 4096) (void)*(volatile char *)((char *)p + o);
+    return ok;
+}
 
 /* CoreAudio's cycle start times wobble by a few frames; placing each cycle at
  * its own time would repeat or drop a sample at every buffer boundary. Keep a
@@ -141,6 +154,10 @@ static void Connect(void)
             m3_shm_header *h = addr;
             if (h->magic == M3_MAGIC && h->version == M3_VERSION &&
                 h->channels == M3_CHANNELS && h->ring_frames == M3_RING_FRAMES) {
+                int w = Wire(addr, len);
+                static int bufsWired;
+                if (!bufsWired) { bufsWired = 1; Wire(inBuf, sizeof inBuf); Wire(stretchBuf, sizeof stretchBuf); }
+                atomic_store(&h->plug_wired, w ? 1u : 2u);
                 gShm = h;                       /* an earlier mapping, if any, is leaked on purpose:
                                                    IO threads may still be using it */
                 gLastBeat = atomic_load(&h->heartbeat);
@@ -571,7 +588,7 @@ static void StretchBlock(const float *in, UInt32 F, float *out, UInt32 n)
     }
 }
 
-static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream,
+static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream,
                      UInt32 client, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *ci,
                      void *mainBuf, void *secondaryBuf)
 {
@@ -601,7 +618,6 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
          * up): a slow average of it, and now and then one source frame more or less, resampled into the block. */
         static double iEma, iBase, iAcc;
         static int iSettle;
-        static float inBuf[(8192 + 8) * M3_CHANNELS];
         int inE = 0;
         {
             double m = (double)w - (double)(t0 + (int64_t)frames);
@@ -690,7 +706,6 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
          * and move the cursor by the part that has built up since the cursor was last placed. */
         static double dEma, dBase, stretchAcc;
         static int dSettle;
-        static float stretchBuf[(8192 + 4) * M3_CHANNELS];
         double drift = 0.0;
         int rebased = (cursorBefore == NO_CURSOR) || (t0 != cursorBefore);
         if (rebased) {
@@ -799,6 +814,24 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
         return 0;
     }
     return 0;
+}
+
+/* how long the plug-in itself holds CoreAudio's IO thread (CoreAudio's overload report blames "the driver taking too long") */
+static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjectID stream,
+                     UInt32 client, UInt32 op, UInt32 frames, const AudioServerPlugInIOCycleInfo *ci,
+                     void *mainBuf, void *secondaryBuf)
+{
+    uint64_t t0 = NsNow();
+    OSStatus r = DoIOInner(d, dev, stream, client, op, frames, ci, mainBuf, secondaryBuf);
+    m3_shm_header *h = gShm;
+    if (h) {
+        uint64_t dt = NsNow() - t0;
+        uint32_t us = (uint32_t)(dt / 1000);
+        if (us > atomic_load_explicit(&h->io_busy_max_us, memory_order_relaxed))
+            atomic_store_explicit(&h->io_busy_max_us, us, memory_order_relaxed);
+        if (dt > 1000000) atomic_fetch_add_explicit(&h->io_busy_over1ms, 1, memory_order_relaxed);
+    }
+    return r;
 }
 
 static AudioServerPlugInDriverInterface gInterface = {

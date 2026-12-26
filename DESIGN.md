@@ -694,3 +694,8 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 
 - Seen on hardware at a 64-frame buffer: clicks with Music as well as with a browser, no late writes, no HAL overload in the log, and CoreAudio's IO thread pausing about 21 ms a few times per 10 s. The Mac has two cores, and in direct mode the daemon still ran its loop as a time-constraint thread every 1 ms although it moves no audio.
 - Change: in direct mode the loop runs at normal priority every 5 ms. Ring mode is unchanged.
+
+## 42. Shared memory kept in RAM, and the plug-in's own IO time (v0.3.0-beta.3-fix5, test build)
+
+- Seen on hardware at a 64-frame buffer (fix4): coreaudiod's debug log says "Overload due to the driver taking too long" and lists page faults on its IO thread, on runs of consecutive 4 KB pages. The built-in output at 64 does not click.
+- Change: the daemon locks the shared memory in RAM (mlock). The plug-in locks its mapping and its two resample buffers too and touches every page before audio starts; where coreaudiod refuses mlock, the touch still maps the pages in. The plug-in measures how long each of its IO calls holds CoreAudio's IO thread, and the diagnostic line shows the longest, the count over 1 ms and whether the memory is locked or only touched. Shared-memory version 8.

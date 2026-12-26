@@ -208,7 +208,7 @@ static void run_session(mbox3 *m)
     uint64_t rt0 = 0, rc0 = 0, rp0 = 0;   /* for the periodic rate log */
     /* diagnostics (click hunt): every 10 s, what grew since the last look; logged when a dropout counter grew, else once a minute */
     uint64_t dg_t = 0; unsigned dg_quiet = 0;
-    uint32_t dg_under = 0, dg_late = 0, dg_lw = 0, dg_jumps = 0, dg_fix = 0, dg_gt128 = 0, dg_w10 = 0, dg_w20 = 0, dg_ahead = 0, dg_dbc = 0;
+    uint32_t dg_under = 0, dg_late = 0, dg_lw = 0, dg_jumps = 0, dg_fix = 0, dg_gt128 = 0, dg_w10 = 0, dg_w20 = 0, dg_ahead = 0, dg_dbc = 0, dg_busy1 = 0;
     int64_t dg_fixfr = 0;
     double dg_step_max = 0, dg_step_raw_max = 0;   /* largest timeline step published / wanted since the last diag line, ns */
     double pub_c = 0, pub_nsf = 0; int have_pub = 0;   /* the last published fit */
@@ -481,14 +481,16 @@ static void run_session(mbox3 *m)
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
                         fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
-                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us)\n",
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us) | plug-in IO call longest %.2f ms, >1ms +%u, memory %s\n",
                                 grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
                                 fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
-                                st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0);
+                                st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0,
+                                atomic_exchange(&h->io_busy_max_us, 0) / 1000.0, atomic_load(&h->io_busy_over1ms) - dg_busy1,
+                                atomic_load(&h->plug_wired) == 1 ? "locked" : atomic_load(&h->plug_wired) == 2 ? "touched" : "?");
                         dg_step_max = 0; dg_step_raw_max = 0;
                     }
                 }
-                dg_t = tn; dg_under = u; dg_late = l; dg_lw = lw; dg_jumps = j; dg_fix = fx; dg_fixfr = ffr; dg_gt128 = g128; dg_w10 = w10; dg_w20 = w20; dg_ahead = ah; dg_dbc = dbc;
+                dg_t = tn; dg_under = u; dg_late = l; dg_lw = lw; dg_jumps = j; dg_fix = fx; dg_fixfr = ffr; dg_gt128 = g128; dg_w10 = w10; dg_w20 = w20; dg_ahead = ah; dg_dbc = dbc; dg_busy1 = atomic_load(&h->io_busy_over1ms);
             }
         }
         atomic_store(&h->underruns, st.playback_underruns);
@@ -606,6 +608,7 @@ int main(void)
 
     void *mem = mmap(NULL, M3_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0);
     if (mem == MAP_FAILED) { perror("mmap"); return 1; }
+    if (mlock(mem, M3_SHM_SIZE) != 0) perror("mbox3d: mlock of the shared memory");   /* keep the rings resident */
     g_shm = mem;
     g_shm->magic = M3_MAGIC;
     g_shm->version = M3_VERSION;
