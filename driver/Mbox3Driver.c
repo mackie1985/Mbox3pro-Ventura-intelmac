@@ -570,6 +570,12 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
         const int64_t inBefore = gInNext;
         int64_t t0 = Place(&gInNext, ci->mInputTime.mSampleTime, &h->in_jumps, NULL, NULL, NULL, NULL);
         uint64_t w = atomic_load_explicit(&h->cap_w, memory_order_acquire);
+        /* When the cursor is (re)placed, put it at the target margin behind the daemon's write position, not at
+         * CoreAudio's own time: that lands anywhere up to a few thousand frames behind, and the slow hold below then
+         * took seconds to pull it in, so the round trip came out different at every start (measured 1630 to 6540). */
+        const int64_t inTarget = (int64_t)(M3_IN_SAFETY_FOR(atomic_load(&gRate)) + 64u * M3_RATE_MULT(atomic_load(&gRate)));
+        if (inBefore == NO_CURSOR || t0 != inBefore)
+            t0 = (int64_t)w - (int64_t)frames - inTarget;
         const float scale = 1.0f / 8388608.0f;
         /* The read cursor is contiguous, and the device delivers a few frames per second more than CoreAudio's cycles
          * take, so the read margin creeps up (measured: about 4 frames per second) until a jump. Hold the margin where
@@ -586,7 +592,7 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
             } else if (iSettle < 128) {
                 iSettle++;
                 iEma += (m - iEma) / 16.0;
-                if (iSettle == 128) iBase = (double)(M3_IN_SAFETY_FOR(atomic_load(&gRate)) + 64u * M3_RATE_MULT(atomic_load(&gRate)));
+                if (iSettle == 128) iBase = (double)inTarget;
             } else if (frames >= 16 && frames <= 8192) {
                 iEma += (m - iEma) / 64.0;
                 iAcc += (iEma - iBase) * ((double)frames / 128.0) / 256.0;
