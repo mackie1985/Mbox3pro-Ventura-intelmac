@@ -460,7 +460,7 @@ static void run_session(mbox3 *m)
                 uint32_t w10 = atomic_load(&h->wake_over10), w20 = atomic_load(&h->wake_over20), ah = atomic_load(&h->ahead_write_frames), dbc = st.capture_dbc_errors;
                 int64_t ffr = atomic_load(&h->io_drift_frames);
                 if (dg_t) {
-                    int grew = u != dg_under || l != dg_late || lw != dg_lw || j != dg_jumps || g128 != dg_gt128 || w10 != dg_w10 || ah != dg_ahead || dbc != dg_dbc;
+                    int grew = u != dg_under || l != dg_late || lw != dg_lw || j != dg_jumps || w20 != dg_w20 || ah != dg_ahead || dbc != dg_dbc;   /* not w10: at a 512 buffer every cycle is 11.6 ms */
                     if (grew || ++dg_quiet >= 6) {
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);

@@ -1087,9 +1087,13 @@ static void *io_thread(void *arg)
             }
             {   /* a stall of the IO thread is a dropout: say where the time went */
                 uint64_t te = now_ns();
-                if (state == ST_RUN && (tb - ta > 60000000ull || tc - tb > 60000000ull || td - tc > 60000000ull || te - td > 60000000ull))
-                    LOG("IO thread stall: run loop %.0f ms, receive %.0f ms, send %.0f ms, status/other %.0f ms",
-                        (double)(tb - ta) / 1e6, (double)(tc - tb) / 1e6, (double)(td - tc) / 1e6, (double)(te - td) / 1e6);
+                /* diagnostic build: report passes longer than 8 ms (the send look-ahead of 64 slots), at most one a second */
+                static uint64_t last_stall_log;
+                if (state == ST_RUN && te - ta > 8000000ull && te - last_stall_log > 1000000000ull) {
+                    last_stall_log = te;
+                    LOG("IO thread stall: pass %.1f ms = run loop %.1f ms, receive %.1f ms, send %.1f ms, status/other %.1f ms",
+                        (double)(te - ta) / 1e6, (double)(tb - ta) / 1e6, (double)(tc - tb) / 1e6, (double)(td - tc) / 1e6, (double)(te - td) / 1e6);
+                }
             }
         } else {
             if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false) == kCFRunLoopRunFinished)
