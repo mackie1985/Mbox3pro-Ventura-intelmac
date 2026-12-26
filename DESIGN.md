@@ -707,3 +707,8 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 ## 44. A finer click detector for the test tone (v0.3.0-beta.3-diag4, test build)
 
 - diag3 with the 440 Hz tone (it ran at a 512 buffer): clicks about once a second, but no big break at any of the three points. The detector now predicts the tone exactly (x[n] = 2 cos(w) x[n-1] - x[n-2]), so a single dropped or repeated frame counts as a small break; big and small breaks are shown apart. Shared-memory version 10.
+
+## 45. Timeline steering instead of steps (v0.3.0-beta.3-fix6, test build)
+
+- diag4 with the 440 Hz tone: every break was already in the audio CoreAudio handed the plug-in, and every one sat on the first frame of a CoreAudio cycle; the built-in output plays the same tone clean. The daemon refits the timeline once a second, and each refit stepped the published line by 5-40 us (one or two frames), which moves CoreAudio's sample time and cuts the client's audio at that cycle.
+- Change: a refit keeps the published line continuous at the newest point and bends its slope (at most 100 ppm) so it meets the fit after 10 s ("tlsteer N" s in mbox3d.conf, 0 = the old slew-limited steps). An error above 2 ms still steps at once. The diagnostic line shows the largest bend and how many CoreAudio cycles began a few frames off.
