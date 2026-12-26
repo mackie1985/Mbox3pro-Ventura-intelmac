@@ -722,3 +722,8 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 
 - diag5 with the 440 Hz tone: at every break on a cycle start, CoreAudio's output time had moved ahead by exactly 4 frames (516 instead of 512), with the cycle counter +1 and the usual wake-up time; CoreAudio reported the device's ticks per frame as exactly 1e9 / 44100, the nominal rate, while the timestamps ran at the device's measured rate, tens of ppm faster. The breaks came about once every 2 s, roughly what a 4-frame catch-up on that difference gives. The built-in output does not click.
 - Change: the published timeline keeps the nominal slope ("tlnominal 0" in mbox3d.conf brings back the measured, steered rate) and stays continuous. The plug-in's cursors already follow the device through the daemon's read and write positions, with their drift loops and resampling. Because CoreAudio's time and the cursors now drift apart slowly, the plug-in counts a real jump when (CoreAudio's time - cursor) changes by more than the tolerance from one cycle to the next, not when it is large.
+
+## 48. CoreAudio's clock against ours (v0.3.0-beta.3-diag6, test build)
+
+- fix7 (nominal-rate timestamps) halved the breaks but did not end them: still exactly +4 frames in CoreAudio's output time at a cycle start. With the published line now a perfect nominal clock, the question is whether CoreAudio's own idea of the current sample time drifts away from it between the jumps.
+- Every output cycle the plug-in compares mCurrentTime's sample time with the sample time our timeline gives at mCurrentTime's host time; the diagnostic line shows the range and the last value, and each break line the value on the cycle before and on the break. Shared-memory version 12.

@@ -530,10 +530,11 @@ static void run_session(mbox3 *m)
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
                         fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
-                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer (or device vs nominal) max %.1f ppm, CoreAudio cycles not contiguous +%u (largest step %d fr), cycle counter skips +%u | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us), steer (or device vs nominal) max %.1f ppm, CoreAudio cycles not contiguous +%u (largest step %d fr), cycle counter skips +%u | CoreAudio's clock minus ours %+.3f..%+.3f fr (last %+.3f) | plug-in IO call longest %.2f ms, >1ms +%u, memory %s | tone breaks big/small: from CoreAudio +%u/+%u (at a cycle start %u), written by plug-in +%u/+%u, sent to device +%u/+%u, empty frames in sound +%u\n",
                                 grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
                                 fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
                                 st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0, dg_steer_ppm_max, atomic_load(&h->ca_gap_cycles) - dg_wob, atomic_exchange(&h->ca_gap_max, 0), atomic_load(&h->ca_counter_skips) - dg_cskip,
+                                atomic_exchange(&h->hal_err_min, INT32_MAX) / 1000.0, atomic_exchange(&h->hal_err_max, INT32_MIN) / 1000.0, atomic_load(&h->hal_err_last) / 1000.0,
                                 atomic_exchange(&h->io_busy_max_us, 0) / 1000.0, atomic_load(&h->io_busy_over1ms) - dg_busy1,
                                 atomic_load(&h->plug_wired) == 1 ? "locked" : atomic_load(&h->plug_wired) == 2 ? "touched" : "?",
                                 atomic_exchange(&h->brk_from_ca, 0), atomic_exchange(&h->brk_from_ca_small, 0), atomic_exchange(&h->brk_from_ca_at_join, 0),
@@ -545,9 +546,10 @@ static void run_session(mbox3 *m)
                             for (uint32_t q = from; q < rn && shown < 4; q++, shown++) {
                                 const struct m3_brk_rec *r = &h->brk_rec[q % 8];
                                 fprintf(stderr, "mbox3d:   break at a cycle start: output time step %+.3f fr, ahead of now %d fr, frames %u (nominal %u), %.2f ms after the last cycle, "
-                                                "cycle counter +%u, ticks/frame device %.4f main %.4f, rate scalar %.6f, %lld fr after the last zero timestamp\n",
+                                                "cycle counter +%u, ticks/frame device %.4f main %.4f, rate scalar %.6f, %lld fr after the last zero timestamp, "
+                                                "CoreAudio's clock minus ours %+.3f fr before, %+.3f fr now, flags 0x%x\n",
                                         r->out_step / 1000.0, r->cur_lead, r->frames, r->nominal, r->gap_us / 1000.0, r->counter_step, r->dev_tpf, r->main_tpf, r->rate_scalar,
-                                        (long long)r->zts_sample_ago);
+                                        (long long)r->zts_sample_ago, r->hal_err_prev / 1000.0, r->hal_err_now == INT32_MIN ? 0.0 : r->hal_err_now / 1000.0, r->cur_flags);
                             }
                             dg_rec = rn;
                         }
@@ -684,6 +686,8 @@ int main(void)
     atomic_store(&g_shm->write_margin_min, INT32_MAX);
     atomic_store(&g_shm->io_jump_max, 0);
     atomic_store(&g_shm->read_margin_min, INT32_MAX);
+    atomic_store(&g_shm->hal_err_min, INT32_MAX);
+    atomic_store(&g_shm->hal_err_max, INT32_MIN);
 
     xpc_connection_t listener = xpc_connection_create_mach_service(
         M3_SERVICE, dispatch_get_main_queue(), XPC_CONNECTION_MACH_SERVICE_LISTENER);

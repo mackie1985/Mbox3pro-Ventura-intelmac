@@ -136,6 +136,7 @@ static uint64_t NsNow(void)
     return mach_absolute_time() * gTimebase.numer / gTimebase.denom;
 }
 static uint64_t NsToTicks(uint64_t ns) { return ns * gTimebase.denom / gTimebase.numer; }
+static uint64_t TicksToNs(uint64_t t) { return t * gTimebase.numer / gTimebase.denom; }
 
 /* ------------------------------------------------------- daemon connection */
 
@@ -561,6 +562,23 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID dev
     return 0;
 }
 
+/* diagnostics: the frame our published timeline puts at host time ns (what GetZeroTimeStamp works from); 0 if none */
+static int OurFrameAt(m3_shm_header *h, uint64_t ns, double *out)
+{
+    if (!h || !atomic_load(&h->tl_valid)) return 0;
+    for (int tries = 0; tries < 4; tries++) {
+        uint32_t a = atomic_load(&h->tl_seq);
+        if (a & 1) continue;
+        uint64_t f = atomic_load(&h->tl_anchor_frame), n = atomic_load(&h->tl_anchor_ns);
+        uint64_t bits = atomic_load(&h->tl_nsf_bits);
+        if (atomic_load(&h->tl_seq) != a) continue;
+        double v; memcpy(&v, &bits, 8);
+        *out = (double)f + ((double)ns - (double)n) / v;
+        return 1;
+    }
+    return 0;
+}
+
 static OSStatus WillDoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, UInt32 client, UInt32 op,
                          Boolean *will, Boolean *inPlace)
 {
@@ -716,6 +734,21 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
                 if (abs(sv) > abs(mv)) atomic_store_explicit(&h->ca_gap_max, sv, memory_order_relaxed);
             }
             if (prevEnd >= 0.0 && cstep != 1) atomic_fetch_add_explicit(&h->ca_counter_skips, 1, memory_order_relaxed);
+            static int32_t errPrev;
+            int32_t errNow = 0; int haveErr = 0;
+            {
+                double of;
+                if ((ci->mCurrentTime.mFlags & kAudioTimeStampSampleHostTimeValid) == kAudioTimeStampSampleHostTimeValid &&
+                    OurFrameAt(h, TicksToNs(ci->mCurrentTime.mHostTime), &of)) {
+                    double e = (ci->mCurrentTime.mSampleTime - of) * 1000.0;
+                    if (e > 2e9) e = 2e9;
+                    if (e < -2e9) e = -2e9;
+                    errNow = (int32_t)llround(e); haveErr = 1;
+                    if (errNow < atomic_load_explicit(&h->hal_err_min, memory_order_relaxed)) atomic_store_explicit(&h->hal_err_min, errNow, memory_order_relaxed);
+                    if (errNow > atomic_load_explicit(&h->hal_err_max, memory_order_relaxed)) atomic_store_explicit(&h->hal_err_max, errNow, memory_order_relaxed);
+                    atomic_store_explicit(&h->hal_err_last, errNow, memory_order_relaxed);
+                }
+            }
             m3_brk_tone(&bCA, atomic_load(&gRate));
             for (UInt32 i = 0; i < frames; i++) {
                 int k = m3_brk_feed(&bCA, buf[(size_t)i * M3_CHANNELS]);
@@ -733,10 +766,13 @@ static OSStatus DoIOInner(AudioServerPlugInDriverRef d, AudioObjectID dev, Audio
                     r->dev_tpf = ci->mDeviceHostTicksPerFrame; r->main_tpf = ci->mMainHostTicksPerFrame;
                     r->rate_scalar = ci->mOutputTime.mRateScalar;
                     r->zts_sample_ago = (int64_t)llround(ot - gLastZtsSample);
+                    r->hal_err_prev = errPrev; r->hal_err_now = haveErr ? errNow : INT32_MIN;
+                    r->cur_flags = ci->mCurrentTime.mFlags;
                     atomic_store_explicit(&h->brk_rec_n, n + 1, memory_order_release);
                 }
             }
             prevEnd = ot + (double)frames; prevCounter = ci->mIOCycleCounter; prevNs = nowNs;
+            if (haveErr) errPrev = errNow;
         }
         int32_t *play = m3_play_ring(h);
         const int64_t cursorBefore = gOutNext;
