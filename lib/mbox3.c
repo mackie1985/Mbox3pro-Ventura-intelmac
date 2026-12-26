@@ -453,7 +453,8 @@ static void irm_log(const char *when)
     if (!dev) return;
     UInt16 local = 0, remote = 0; UInt32 gen = 0;
     (*dev)->GetLocalNodeID(dev, &local);
-    (*dev)->GetRemoteNodeID(dev, &gen, &remote);
+    (*dev)->GetBusGeneration(dev, &gen);
+    (*dev)->GetRemoteNodeID(dev, gen, &remote);
     UInt16 nodes[2] = { local, remote };
     for (int i = 0; i < 2; i++) {
         uint32_t v[3] = {0, 0, 0}; IOReturn r[3];
