@@ -684,3 +684,8 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 
 - Seen on hardware: after a reinstall, every start failed with `rx: AllocateChannel returned 0xe00002be` (no resources), also after a cable re-plug, a power cycle of the Mbox and a reboot of the Mac. Only the Mbox was on the bus.
 - Change: on such a failure the library logs the IRM registers (bandwidth, channels) of both nodes, forces a bus reset and tries again after 2 s. If the IRM still has nothing free, it uses fixed channels without the IRM (device -> host 1, host -> device 2) for the rest of the daemon's life, and says so in the log.
+
+## 40. Timeline slew limit (v0.3.0-beta.3-fix3, test build)
+
+- Seen on hardware at a 64-frame buffer with the small-buffer floor (§38): no late writes any more (write margin min about 1000), yet clicks, and CoreAudio's IO thread still paused about 21 ms one to eight times per 10 s; at 128 and above it did not. The daemon refits the timeline once a second and publishes it as a jump; a step in the zero timestamps that is small against a 128-frame cycle can be larger than a 64-frame cycle (1.45 ms), which CoreAudio may answer with a resync pause.
+- Change: each refit may move the predicted time of the newest frame by at most 50 us from the previous fit ("tlslew N" in mbox3d.conf, us, 0 = off). The diagnostic line shows the largest published and wanted step of the last interval, so the cause can be checked.

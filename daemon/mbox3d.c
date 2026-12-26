@@ -63,6 +63,11 @@ static void scale_for_rate(void) { g_prefill = g_prefill_base * M3_RATE_MULT(g_r
 static int g_auto_restarts;   /* restarts in a row that were made because the stream was unhealthy */
 static unsigned g_ahead = M3_TX_AHEAD_SLOTS;   /* send look-ahead in slots */
 static unsigned g_slack_base = M3_OUT_SLACK;   /* write slack of the plug-in's output cursor, frames at 44.1 / 48 kHz */
+/* Timeline slew limit (v0.3.0-beta.3-fix3): each new fit may move the predicted time of the newest frame by at most this
+ * many ns from the previous fit. A step in the plug-in's zero timestamps makes CoreAudio's IO thread miss its deadline at
+ * small buffers (64 frames = 1.45 ms), which it answers with a pause of about 20 ms and a click. "tlslew N" (us) in
+ * mbox3d.conf, 0 = off. */
+static unsigned g_tl_slew_us = 50;
 static unsigned g_direct = 1;   /* 1: the library's IO thread reads and writes the shared rings itself (no pump, no prefill);
                                    0: the older ring mode with the pump thread ("direct 0" in mbox3d.conf) */
 
@@ -135,6 +140,7 @@ static void load_conf(void)
         else if (!strcmp(key, "ahead") && v >= 48 && v <= 480) g_ahead = v;
         else if (!strcmp(key, "slack") && v <= 2048) g_slack_base = v;
         else if (!strcmp(key, "direct") && v <= 1) g_direct = v;
+        else if (!strcmp(key, "tlslew") && v <= 100000) g_tl_slew_us = v;
     }
     fclose(f);
 }
@@ -204,6 +210,8 @@ static void run_session(mbox3 *m)
     uint64_t dg_t = 0; unsigned dg_quiet = 0;
     uint32_t dg_under = 0, dg_late = 0, dg_lw = 0, dg_jumps = 0, dg_fix = 0, dg_gt128 = 0, dg_w10 = 0, dg_w20 = 0, dg_ahead = 0, dg_dbc = 0;
     int64_t dg_fixfr = 0;
+    double dg_step_max = 0, dg_step_raw_max = 0;   /* largest timeline step published / wanted since the last diag line, ns */
+    double pub_c = 0, pub_nsf = 0; int have_pub = 0;   /* the last published fit */
     uint32_t pk = 0; uint64_t pk_t = 0;   /* peak of the audio handed to the device, for the diagnostics */
     double base = 0;
     unsigned nbase = 0;
@@ -333,6 +341,14 @@ static void run_session(mbox3 *m)
                 for (unsigned k = 0; k < np; k++) rs[k] = ys[k] - nsf * xs[k];
                 qsort(rs, np, sizeof(double), cmp_double);
                 double c = rs[np / 2], x0 = xs[np - 1];
+                if (have_pub) {   /* slew limit: see g_tl_slew_us */
+                    double was = pub_c + pub_nsf * x0, want = c + nsf * x0, d = want - was, ad = d < 0 ? -d : d;
+                    if (ad > dg_step_raw_max) dg_step_raw_max = ad;
+                    double lim = (double)g_tl_slew_us * 1000.0;
+                    if (g_tl_slew_us && ad > lim) { want = was + (d < 0 ? -lim : lim); c = want - nsf * x0; ad = lim; }
+                    if (ad > dg_step_max) dg_step_max = ad;
+                }
+                pub_c = c; pub_nsf = nsf; have_pub = 1;
                 uint32_t sq = atomic_load(&h->tl_seq);
                 atomic_store(&h->tl_seq, sq + 1);
                 uint64_t bits; memcpy(&bits, &nsf, 8);
@@ -465,10 +481,11 @@ static void run_session(mbox3 *m)
                         dg_quiet = 0;
                         int32_t wm = atomic_exchange(&h->write_margin_min, INT32_MAX);
                         fprintf(stderr, "mbox3d: diag 10s: %s under +%u late +%u dbc +%u | plug-in late writes +%u fr, write margin min %d, too far ahead +%u fr, real jumps +%u, off-cursor >128 +%u, "
-                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u\n",
+                                        "stretched/moved +%u (%+lld fr), CoreAudio gaps >10ms +%u >20ms +%u, longest %.1f ms | IO thread longest pause %.1f ms (session) | frames per cycle %u | timeline step max %.0f us (wanted %.0f us)\n",
                                 grew ? "DROPOUT" : "ok", u - dg_under, l - dg_late, dbc - dg_dbc, lw - dg_lw, wm == INT32_MAX ? 0 : wm, ah - dg_ahead, j - dg_jumps, g128 - dg_gt128,
                                 fx - dg_fix, (long long)(ffr - dg_fixfr), w10 - dg_w10, w20 - dg_w20, atomic_exchange(&h->wake_gap_max_us, 0) / 1000.0,
-                                st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last));
+                                st.max_service_gap_ms, (unsigned)atomic_load(&h->io_frames_last), dg_step_max / 1000.0, dg_step_raw_max / 1000.0);
+                        dg_step_max = 0; dg_step_raw_max = 0;
                     }
                 }
                 dg_t = tn; dg_under = u; dg_late = l; dg_lw = lw; dg_jumps = j; dg_fix = fx; dg_fixfr = ffr; dg_gt128 = g128; dg_w10 = w10; dg_w20 = w20; dg_ahead = ah; dg_dbc = dbc;
