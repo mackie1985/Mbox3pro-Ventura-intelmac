@@ -78,9 +78,27 @@ static int64_t Place(int64_t *cursor, double sampleTime, _Atomic UInt32 *jumps, 
 }
 /* where the output cursor goes when it is (re)placed: just far enough ahead of the daemon's read position for this cycle's
  * frames to arrive in time (one cycle + the safety offset CoreAudio keeps + the daemon's take-in delay + a slack) */
-static int64_t OutLead(m3_shm_header *h, UInt32 frames)
+/* Small buffers (below 128 frames at 44.1 / 48 kHz): measured on an Intel MacBook Air, CoreAudio's own IO thread then wakes
+ * about 21 ms late a few times every 10 s, and a lead of one cycle + safety + slack (384 frames at 64) is too short: those
+ * blocks arrive after the daemon took the frames, which clicks, in any app. At such buffers the lead is at least
+ * M3_SMALL_BUF_LEAD_FOR (26 ms), and the extra is added to the reported output latency, so the latency stays true. */
+#define M3_SMALL_BUF_FOR(rate) (128u * M3_RATE_MULT(rate))
+#define M3_SMALL_BUF_LEAD_FOR(rate) (1152u * M3_RATE_MULT(rate))
+static _Atomic UInt32 gSmallBufExtra;   /* frames the floor adds to the lead (and to the reported output latency) right now */
+static int64_t OutLeadPlain(m3_shm_header *h, UInt32 frames)
 {
     return (int64_t)frames + (int64_t)M3_OUT_SAFETY_FOR(atomic_load(&gRate)) + (int64_t)atomic_load_explicit(&h->out_lead_extra, memory_order_relaxed);
+}
+static UInt32 SmallBufExtra(m3_shm_header *h, UInt32 frames)
+{
+    UInt32 r = atomic_load(&gRate);
+    if (frames >= M3_SMALL_BUF_FOR(r)) return 0;
+    int64_t n = OutLeadPlain(h, frames), floorLead = (int64_t)M3_SMALL_BUF_LEAD_FOR(r);
+    return n < floorLead ? (UInt32)(floorLead - n) : 0;
+}
+static int64_t OutLead(m3_shm_header *h, UInt32 frames)
+{
+    return OutLeadPlain(h, frames) + (int64_t)SmallBufExtra(h, frames);
 }
 static m3_shm_header *_Atomic gShm;
 static mach_timebase_info_data_t gTimebase;
@@ -302,7 +320,7 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
         /* the daemon says what its mode gives; without a daemon, the direct mode's value (the default) */
         m3_shm_header *hl = gShm;
         UInt32 ol = hl ? atomic_load_explicit(&hl->out_latency, memory_order_relaxed) : 0;
-        RET_VAL(UInt32, ol ? ol : M3_OUT_LATENCY_DIRECT_FOR(atomic_load(&gRate)));
+        RET_VAL(UInt32, (ol ? ol : M3_OUT_LATENCY_DIRECT_FOR(atomic_load(&gRate))) + atomic_load(&gSmallBufExtra));
     }
     case kAudioStreamPropertyVirtualFormat:
     case kAudioStreamPropertyPhysicalFormat: { AudioStreamBasicDescription f = Format(); RET_BYTES(&f, sizeof(f)); }
@@ -643,6 +661,22 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
                 if (us > 20000) atomic_fetch_add_explicit(&h->wake_over20, 1, memory_order_relaxed);
             }
             lastWake = nowNs;
+        }
+        {   /* the small-buffer floor follows the cycle size; tell CoreAudio when the output latency changes (off the IO thread) */
+            /* up at once; down only after 500 cycles in a row want less (several seconds), so a stray cycle of another size
+             * does not move the cursor back and forth */
+            static UInt32 downRun;
+            UInt32 ex = SmallBufExtra(h, frames), cur = atomic_load(&gSmallBufExtra);
+            if (ex < cur) { if (++downRun < 500) ex = cur; } else downRun = 0;
+            if (ex != cur) {
+                downRun = 0;
+                atomic_store(&gSmallBufExtra, ex);
+                gOutNext = NO_CURSOR;   /* re-place the cursor with the new lead */
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    AudioObjectPropertyAddress la = { kAudioStreamPropertyLatency, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+                    if (gHost) gHost->PropertiesChanged(gHost, kOutStreamID, 1, &la);
+                });
+            }
         }
         int32_t *play = m3_play_ring(h);
         const int64_t cursorBefore = gOutNext;

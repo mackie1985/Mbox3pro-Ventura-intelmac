@@ -673,3 +673,9 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 - The old path stays as "ring mode": `direct 0` in `/var/db/mbox3d.conf`.
 - Expected (not measured): round trip at buffer 128 about 1000 to 1150 samples instead of about 1430 to 1630. The write margin may sit lower than in beta.2, because `play_pos` now moves at the IO thread's wake-ups (2 to 3.5 ms) instead of the pump's (1 ms).
 - To check on hardware: RTL at buffers 64 / 128 / 512, `write margin min` / `read margin min` and late writes / reads in `m3_shm_check watch`, playback and recording by ear, a 10-minute run, 44.1 / 48 / 96 kHz, and the same with `direct 0`.
+
+## 38. Small buffers: a floor under the output lead (v0.3.0-beta.3-fix1, test build)
+
+- Seen on hardware (Intel MacBook Air, diagnostic build): at a 64-frame buffer CoreAudio's own IO thread woke about 21 ms late a few times every 10 s. The plug-in's output lead there is one cycle + safety + slack (384 frames, 8.7 ms), so those blocks came after the daemon had taken the frames: late writes, cursor jumps and clicks in any app (YouTube too, when another app had set 64). At 128 and 512 there were no late writes.
+- Change: below 128 frames (x2 at 88.2 / 96 kHz) the lead is at least 1152 frames (26 ms). The extra is added to the reported output latency (kAudioStreamPropertyLatency, with a change notification), so the latency stays true. It switches on at once and off only after 500 cycles at a larger size.
+- Cost: at 64 the output latency is then about what 512 gives. 128 and above are unchanged.
