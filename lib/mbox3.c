@@ -117,6 +117,7 @@ struct mbox3 {
     /* IO thread state */
     uint64_t t_start_ms, t_clock_ms, t_lock_since_ms, t_poll_ms;
     int mixer_done, clock_switched;
+    int alloc_failed;   /* the last rx_begin / tx_begin failed in AllocateChannel */
 
     /* receive (device -> host) */
     IOFireWireLibIsochChannelRef rx_ch;
@@ -433,11 +434,47 @@ static void *iso_alloc(size_t bytes)
 
 #define ISO_FAIL(what) do { LOG("isochronous setup failed: %s", what); return -1; } while (0)
 
+/* Isochronous resources. Normally the channels are allocated through the bus's IRM. If the IRM has nothing free
+ * (seen on hardware: AllocateChannel 0xe00002be after every restart, a bus reset and a reboot did not help), the
+ * daemon falls back to fixed channels without the IRM. With only this Mac and the Mbox on the bus nobody else uses
+ * them. The masks are single channels (1 and 2 if the mask's top bit is channel 0, as the IRM's register is). */
+static int g_no_irm;
+#define RX_FIXED_CHAN_MASK (1ULL << 62)   /* device -> host */
+#define TX_FIXED_CHAN_MASK (1ULL << 61)   /* host -> device */
+static IOReturn rx_fixed_supported(IOFireWireLibIsochPortRef p, IOFWSpeed *speed, UInt64 *chans)
+{ (void)p; *speed = kFWSpeed400MBit; *chans = RX_FIXED_CHAN_MASK; return kIOReturnSuccess; }
+static IOReturn tx_fixed_supported(IOFireWireLibIsochPortRef p, IOFWSpeed *speed, UInt64 *chans)
+{ (void)p; *speed = kFWSpeed400MBit; *chans = TX_FIXED_CHAN_MASK; return kIOReturnSuccess; }
+
+/* Log the IRM's BANDWIDTH_AVAILABLE and CHANNELS_AVAILABLE_HI / _LO on both nodes (one of them is the IRM). */
+static void irm_log(const char *when)
+{
+    IOFireWireLibDeviceRef dev = dice_device();
+    if (!dev) return;
+    UInt16 local = 0, remote = 0; UInt32 gen = 0;
+    (*dev)->GetLocalNodeID(dev, &local);
+    (*dev)->GetRemoteNodeID(dev, &gen, &remote);
+    UInt16 nodes[2] = { local, remote };
+    for (int i = 0; i < 2; i++) {
+        uint32_t v[3] = {0, 0, 0}; IOReturn r[3];
+        for (int k = 0; k < 3; k++) {
+            FWAddress a = { .nodeID = nodes[i], .addressHi = 0xffff, .addressLo = 0xf0000220u + 4u * (unsigned)k };
+            UInt32 size = 4; uint8_t b[4] = {0};
+            (*dev)->GetBusGeneration(dev, &gen);
+            r[k] = (*dev)->Read(dev, 0, &a, b, &size, false, gen);
+            v[k] = dice_be32(b);
+        }
+        LOG("IRM registers %s, %s node 0x%04x: bandwidth %u (0x%x), channels hi 0x%08x lo 0x%08x (read 0x%x 0x%x 0x%x)",
+            when, i ? "Mbox" : "this Mac", (unsigned)nodes[i], (unsigned)v[0], (unsigned)r[0], (unsigned)v[1], (unsigned)v[2],
+            (unsigned)r[0], (unsigned)r[1], (unsigned)r[2]);
+    }
+}
+
 static int rx_begin(mbox3 *m)
 {
     IOFireWireLibDeviceRef dev = dice_device();
 
-    m->rx_ch = (*dev)->CreateIsochChannel(dev, true, rx_chan_payload(),
+    m->rx_ch = (*dev)->CreateIsochChannel(dev, !g_no_irm, rx_chan_payload(),
         kFWSpeed400MBit, CFUUIDGetUUIDBytes(kIOFireWireIsochChannelInterfaceID));
     m->rx_remote = (*dev)->CreateRemoteIsochPort(dev, true,
         CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
@@ -446,6 +483,7 @@ static int rx_begin(mbox3 *m)
     (*m->rx_remote)->SetReleasePortHandler(m->rx_remote, tx_on_release);
     (*m->rx_remote)->SetStartHandler(m->rx_remote, on_start);
     (*m->rx_remote)->SetStopHandler(m->rx_remote, on_stop);
+    if (g_no_irm) (*m->rx_remote)->SetGetSupportedHandler(m->rx_remote, rx_fixed_supported);
 
     m->rx_ring = iso_alloc((size_t)RX_PACKETS * RX_STRIDE);
     if (!m->rx_ring) ISO_FAIL("rx: buffer");
@@ -481,6 +519,7 @@ static int rx_begin(mbox3 *m)
         if (ar != kIOReturnSuccess) {
             LOG("rx: AllocateChannel returned 0x%08x (a bus reset, i.e. unplugging the FireWire cable for a few seconds, frees allocations left by an earlier run)", (unsigned)ar);
             (*m->rx_ch)->ReleaseChannel(m->rx_ch);   /* give back whatever was taken */
+            m->alloc_failed = 1;
             ISO_FAIL("rx: AllocateChannel");
         }
     }
@@ -637,7 +676,7 @@ static int tx_begin(mbox3 *m)
 {
     IOFireWireLibDeviceRef dev = dice_device();
 
-    m->tx_ch = (*dev)->CreateIsochChannel(dev, true, tx_chan_payload(),
+    m->tx_ch = (*dev)->CreateIsochChannel(dev, !g_no_irm, tx_chan_payload(),
         kFWSpeed400MBit, CFUUIDGetUUIDBytes(kIOFireWireIsochChannelInterfaceID));
     m->tx_remote = (*dev)->CreateRemoteIsochPort(dev, false,
         CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
@@ -646,6 +685,7 @@ static int tx_begin(mbox3 *m)
     (*m->tx_remote)->SetReleasePortHandler(m->tx_remote, rx_on_release);
     (*m->tx_remote)->SetStartHandler(m->tx_remote, on_start);
     (*m->tx_remote)->SetStopHandler(m->tx_remote, on_stop);
+    if (g_no_irm) (*m->tx_remote)->SetGetSupportedHandler(m->tx_remote, tx_fixed_supported);
 
     m->tx_buf = iso_alloc((size_t)TX_SLOTS * TX_STRIDE);
     if (!m->tx_buf) ISO_FAIL("tx: buffer");
@@ -699,6 +739,7 @@ static int tx_begin(mbox3 *m)
         if (ar != kIOReturnSuccess) {
             LOG("tx: AllocateChannel returned 0x%08x (a bus reset, i.e. unplugging the FireWire cable for a few seconds, frees allocations left by an earlier run)", (unsigned)ar);
             (*m->tx_ch)->ReleaseChannel(m->tx_ch);   /* give back whatever was taken */
+            m->alloc_failed = 1;
             ISO_FAIL("tx: AllocateChannel");
         }
     }
@@ -896,7 +937,29 @@ static int bring_up(mbox3 *m)
 
     uint16_t node = 0;
     if (dice_local_node_id(&node) == 0) m->node = node;
-    if (rx_begin(m) != 0 || tx_begin(m) != 0) { rc = MBOX3_ERR_ISOCH; goto fail; }
+    m->alloc_failed = 0;
+    int iso = (rx_begin(m) != 0 || tx_begin(m) != 0);
+    if (iso && m->alloc_failed && !g_no_irm) {
+        /* the IRM had nothing free: free stale allocations with a bus reset, then, if that is not enough, use fixed
+         * channels without the IRM (kept for the rest of this daemon's life) */
+        irm_log("after the failed allocation");
+        tx_end(m); rx_end(m);
+        IOFireWireLibDeviceRef dev = dice_device();
+        LOG("forcing a FireWire bus reset to free stale isochronous allocations");
+        if (dev) (*dev)->BusReset(dev);
+        usleep(2000000);
+        m->alloc_failed = 0;
+        iso = (rx_begin(m) != 0 || tx_begin(m) != 0);
+        if (iso && m->alloc_failed) {
+            irm_log("after the bus reset");
+            tx_end(m); rx_end(m);
+            LOG("the IRM still has no free isochronous resources; using fixed channels without the IRM");
+            g_no_irm = 1;
+            m->alloc_failed = 0;
+            iso = (rx_begin(m) != 0 || tx_begin(m) != 0);
+        }
+    }
+    if (iso) { rc = MBOX3_ERR_ISOCH; goto fail; }
 
     m->t_start_ms = now_ms();
     m->t_clock_ms = 0;

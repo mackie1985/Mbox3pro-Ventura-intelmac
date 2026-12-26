@@ -679,3 +679,8 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 - Seen on hardware (Intel MacBook Air, diagnostic build): at a 64-frame buffer CoreAudio's own IO thread woke about 21 ms late a few times every 10 s. The plug-in's output lead there is one cycle + safety + slack (384 frames, 8.7 ms), so those blocks came after the daemon had taken the frames: late writes, cursor jumps and clicks in any app (YouTube too, when another app had set 64). At 128 and 512 there were no late writes.
 - Change: below 128 frames (x2 at 88.2 / 96 kHz) the lead is at least 1152 frames (26 ms). The extra is added to the reported output latency (kAudioStreamPropertyLatency, with a change notification), so the latency stays true. It switches on at once and off only after 500 cycles at a larger size.
 - Cost: at 64 the output latency is then about what 512 gives. 128 and above are unchanged.
+
+## 39. When the IRM has no free isochronous resources (v0.3.0-beta.3-fix2, test build)
+
+- Seen on hardware: after a reinstall, every start failed with `rx: AllocateChannel returned 0xe00002be` (no resources), also after a cable re-plug, a power cycle of the Mbox and a reboot of the Mac. Only the Mbox was on the bus.
+- Change: on such a failure the library logs the IRM registers (bandwidth, channels) of both nodes, forces a bus reset and tries again after 2 s. If the IRM still has nothing free, it uses fixed channels without the IRM (device -> host 1, host -> device 2) for the rest of the daemon's life, and says so in the log.
