@@ -496,7 +496,9 @@ static void run_session(mbox3 *m)
         atomic_store(&h->dbc_errors, st.capture_dbc_errors);
         atomic_store(&h->late_slots, st.late_slots);
         atomic_store(&h->clock_locked, (uint32_t)st.clock_locked);
-        sleep_ms(1);
+        /* direct mode: this loop moves no audio (the IO thread does), so it runs every 5 ms at normal priority and leaves
+         * the CPU to CoreAudio's and the library's real-time threads (v0.3.0-beta.3-fix4) */
+        sleep_ms(g_direct ? 5 : 1);
     }
     atomic_store(&h->cur_rate, 0);
     atomic_store(&h->state, M3_STATE_NO_DEVICE);
@@ -505,7 +507,7 @@ static void run_session(mbox3 *m)
 static void *pump_thread(void *arg)
 {
     (void)arg;
-    mbox3_make_thread_realtime(1000);   /* the pump must not stall: a stall is an underrun */
+    if (!g_direct) mbox3_make_thread_realtime(1000);   /* ring mode: the pump must not stall, a stall is an underrun */
     int waiting = 0;   /* logged once per absence, not every 2 s */
     int lock_failed = 0;
     while (!g_quit) {

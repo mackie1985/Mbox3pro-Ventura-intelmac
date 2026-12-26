@@ -689,3 +689,8 @@ Status: **verified on hardware** (MacBook Air 2017, macOS 13): 44.1 / 48 / 88.2 
 
 - Seen on hardware at a 64-frame buffer with the small-buffer floor (§38): no late writes any more (write margin min about 1000), yet clicks, and CoreAudio's IO thread still paused about 21 ms one to eight times per 10 s; at 128 and above it did not. The daemon refits the timeline once a second and publishes it as a jump; a step in the zero timestamps that is small against a 128-frame cycle can be larger than a 64-frame cycle (1.45 ms), which CoreAudio may answer with a resync pause.
 - Change: each refit may move the predicted time of the newest frame by at most 50 us from the previous fit ("tlslew N" in mbox3d.conf, us, 0 = off). The diagnostic line shows the largest published and wanted step of the last interval, so the cause can be checked.
+
+## 41. Direct mode: the daemon's loop off real time (v0.3.0-beta.3-fix4, test build)
+
+- Seen on hardware at a 64-frame buffer: clicks with Music as well as with a browser, no late writes, no HAL overload in the log, and CoreAudio's IO thread pausing about 21 ms a few times per 10 s. The Mac has two cores, and in direct mode the daemon still ran its loop as a time-constraint thread every 1 ms although it moves no audio.
+- Change: in direct mode the loop runs at normal priority every 5 ms. Ring mode is unchanged.
