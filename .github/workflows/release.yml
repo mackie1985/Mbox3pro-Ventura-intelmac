@@ -1,0 +1,57 @@
+name: Release
+
+# Builds the installer package and publishes it as a GitHub Release, from the browser:
+#   Actions tab > Release > Run workflow
+#     version  the tag to create, e.g. v0.3.0-beta.3 (leave it empty to use "v" + the VERSION file)
+#     draft    ticked: a private draft you can check on the Releases page and publish later
+# A version with a "-" in it (e.g. -beta.3) is marked as a pre-release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version tag to create, e.g. v0.3.0-beta.3 (empty: v + VERSION file)"
+        required: false
+        default: ""
+      draft:
+        description: "Create as a private draft (publish it later from the Releases page)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        run: |
+          ver=$(cat VERSION)
+          tag="${{ github.event.inputs.version }}"
+          [ -n "$tag" ] || tag="v$ver"
+          if [ "${tag#v}" != "$ver" ]; then
+            echo "::error::tag $tag does not match the VERSION file ($ver): change VERSION first, or leave the version empty"
+            exit 1
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+
+      - name: Unit tests
+        run: make test
+
+      - name: Installer package (universal)
+        run: |
+          chmod 755 scripts/*.sh scripts/pkg/*      # files uploaded in the browser lose the executable bit
+          sh scripts/make_pkg.sh
+          lipo build/mbox3d -verify_arch x86_64 arm64
+          lipo build/Mbox3.driver/Contents/MacOS/Mbox3Driver -verify_arch x86_64 arm64
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT: ${{ github.event.inputs.draft == 'true' && '--draft' || '' }}
+        run: |
+          case "$TAG" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
+          gh release create "$TAG" build/Mbox3pro-Ventura-intelmac-*.pkg --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$TAG" --generate-notes $DRAFT $PRE
