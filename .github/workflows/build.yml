@@ -1,0 +1,67 @@
+name: Build
+
+# Runs on every push to any branch (an upload or edit on github.com is a push too) and from the Actions tab
+# (Build > Run workflow). The results are on the run's page under "Artifacts":
+#   Mbox3-pkg    the installer package, build/Mbox3pro-Ventura-intelmac-<version>.pkg (universal, not signed or notarised)
+#   Mbox3-build  a zip of the Intel build: Mbox3.driver, mbox3d, m3_shm_check, mbox3_demo, dice_ctl, dice_probe,
+#                with scripts/ and ui/ so that scripts/install.sh all works after unzipping
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel        # an Intel Mac, like the Macs this driver is for
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sw_vers
+          xcrun --show-sdk-version
+          cc --version
+          echo "version: $(cat VERSION)"
+
+      - name: Unit tests
+        run: make test
+
+      - name: Build (Intel, like make on the Mac)
+        run: |
+          make clean
+          MACOSX_DEPLOYMENT_TARGET=12.0 make daemon driver shmcheck demo ctl probe
+          file build/mbox3d build/Mbox3.driver/Contents/MacOS/Mbox3Driver
+          codesign --verify --verbose build/Mbox3.driver
+
+      - name: Zip the Intel build
+        run: |
+          ver=$(cat VERSION)
+          out="dist/Mbox3-build-$ver"
+          mkdir -p "$out/build" "$out/scripts"
+          ditto build/Mbox3.driver "$out/build/Mbox3.driver"
+          cp build/mbox3d build/m3_shm_check build/mbox3_demo build/dice_ctl build/dice_probe "$out/build/"
+          cp scripts/install.sh scripts/uninstall.sh scripts/com.mbox3pro.driver.daemon.plist "$out/scripts/"
+          cp -R ui "$out/"
+          cp README.md LICENSE COPYING VERSION "$out/"
+          chmod 755 "$out"/build/mbox3d "$out"/build/m3_shm_check "$out"/build/mbox3_demo "$out"/build/dice_ctl \
+                    "$out"/build/dice_probe "$out"/scripts/*.sh   # files uploaded in the browser lose the executable bit
+          # ditto keeps the executable bits and the ad-hoc signature (a plain artifact upload would drop them)
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent "Mbox3-build-$ver" "Mbox3-build-$ver.zip")
+
+      - name: Installer package (universal)
+        run: |
+          chmod 755 scripts/*.sh scripts/pkg/*      # files uploaded in the browser lose the executable bit
+          sh scripts/make_pkg.sh
+          lipo build/mbox3d -verify_arch x86_64 arm64
+          lipo build/Mbox3.driver/Contents/MacOS/Mbox3Driver -verify_arch x86_64 arm64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mbox3-pkg
+          path: build/Mbox3pro-Ventura-intelmac-*.pkg
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mbox3-build
+          path: dist/Mbox3-build-*.zip
+          if-no-files-found: error
