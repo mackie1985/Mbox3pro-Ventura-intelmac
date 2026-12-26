@@ -177,7 +177,7 @@ static void Connect(void)
                                                    IO threads may still be using it */
                 {   /* the clock properties from mbox3d.conf: tell CoreAudio when they differ from what it has */
                     UInt32 ca = atomic_load(&h->clock_algo);
-                    UInt32 algo = ca == 1 ? kAudioDeviceClockAlgorithmRaw : ca == 2 ? kAudioDeviceClockAlgorithmTwelvePtMovingWindowAverage
+                    UInt32 algo = ca == 1 ? kAudioDeviceClockAlgorithmRaw : ca == 2 ? kAudioDeviceClockAlgorithm12PtMovingWindowAverage
                                                                            : kAudioDeviceClockAlgorithmSimpleIIR;
                     UInt32 stable = atomic_load(&h->clock_unstable) ? 0 : 1;
                     if ((algo != atomic_load(&gClockAlgo) || stable != atomic_load(&gClockStable)) && gHost) {
