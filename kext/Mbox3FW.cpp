@@ -12,6 +12,8 @@
  * It has no IOKitPersonalities, so it never attaches to anything by itself and is never loaded at boot.
  * Control from a terminal (root):
  *   sysctl -w debug.mbox3fw.latency=4    interrupt latency asked of the listener, in bus cycles of 125 us (1-64)
+ *   sysctl -w debug.mbox3fw.bitrate=100  expected stream bit rate, Mbit/s (sizes the listener's buffers)
+ *   sysctl -w debug.mbox3fw.return_cycles=64  how long a packet may be kept, bus cycles (sizes the buffers too)
  *   sysctl -w debug.mbox3fw.listen=N     start listening on iso channel N (the daemon logs "device TX stream on iso channel N")
  *   sysctl -w debug.mbox3fw.listen=-1    stop
  *   sysctl -w debug.mbox3fw.reset=1      clear the statistics
@@ -40,6 +42,8 @@ static IOFireWireController *gCtl;             /* retained while listening */
 static IOFireWireMultiIsochReceiveListener *gListener;
 static int gChannel = -1;
 static int gLatencyCycles = 4;
+static int gBitrateMbit = 100;                 /* expected stream bit rate handed to the listener (sizes its buffers) */
+static int gReturnCycles = 64;                 /* how long we may keep a packet, bus cycles (also sizes its buffers) */
 static FWMultiIsochReceiveListenerParams gParams;
 
 /* statistics: written in the packet callback (serialised by the FireWire work loop), read by sysctl */
@@ -50,6 +54,8 @@ static volatile uint64_t gGapMaxNs, gHist[NHIST];
 static volatile uint64_t gDelaySumUs, gDelayN, gDelayMaxUs, gDelayHist[NHIST];
 static volatile uint32_t gLastRxTime, gLastCycleTime, gLastSize;
 static volatile uint32_t gResetReq;
+static volatile uint64_t gOutages, gOutageNs, gOutageMaxNs;   /* gaps of 8 ms or more between packets: the stream did not reach us */
+static volatile uint32_t gAfterOutage;                       /* the first packet after an outage: kept out of the delay figures */
 
 static uint64_t now_ns(void)
 {
@@ -73,6 +79,8 @@ static void clear_stats(void)
     gDelaySumUs = gDelayN = gDelayMaxUs = 0;
     for (unsigned i = 0; i < NHIST; i++) { gHist[i] = 0; gDelayHist[i] = 0; }
     gLastRxTime = gLastCycleTime = gLastSize = 0;
+    gOutages = gOutageNs = gOutageMaxNs = 0;
+    gAfterOutage = 0;
 }
 
 /* Cycle count within 8 s (3 bits of seconds, 13 bits of cycles = 64000 cycles of 125 us) from a 32-bit bus cycle time
@@ -101,6 +109,12 @@ static IOReturn rx_packet(void *refcon, IOFireWireMultiIsochReceivePacket *pkt)
         uint64_t gap = t - gLastNs;
         if (gap > gGapMaxNs) gGapMaxNs = gap;
         gHist[hist_bin(gap / 1000)]++;
+        if (gap >= 8000000ULL) {
+            gOutages++;
+            gOutageNs += gap;
+            if (gap > gOutageMaxNs) gOutageMaxNs = gap;
+            gAfterOutage = 1;
+        }
     } else {
         gStartNs = t;
     }
@@ -110,7 +124,7 @@ static IOReturn rx_packet(void *refcon, IOFireWireMultiIsochReceivePacket *pkt)
     if (size <= 8) gEmpty++;           /* CIP header only: a NO-DATA packet */
 
     /* how many bus cycles ago the packet was received (mod 8 s) */
-    if (ct) {
+    if (ct && !gAfterOutage) {
         uint32_t a = cyc8_from_cycletime(ct), b = cyc8_from_stamp(rxt);
         uint32_t d = (a + 64000 - b) % 64000;
         if (d < 8000) {                /* ignore nonsense (wrong stamp format) */
@@ -121,6 +135,7 @@ static IOReturn rx_packet(void *refcon, IOFireWireMultiIsochReceivePacket *pkt)
             gDelayHist[hist_bin(us)]++;
         }
     }
+    gAfterOutage = 0;
     gLastRxTime = rxt;
     gLastCycleTime = ct;
     gLastSize = size;
@@ -162,8 +177,10 @@ static int start_listening_locked(int chan)
     if (!ctl) { IOLog(LOGP "no FireWire controller\n"); return ENODEV; }
     clear_stats();
     gParams.maxLatencyInFireWireCycles = (UInt32)gLatencyCycles;
-    gParams.expectedStreamBitRate = 20 * 1000 * 1000;      /* about 10 ch x 32 bit x 48 kHz plus headers, generous */
-    gParams.clientPacketReturnLatencyInFireWireCycles = (UInt32)gLatencyCycles;
+    /* The stream is about 8000 packets/s x 304 bytes = 19.5 Mbit/s at 44.1 kHz. 0.5.0d1 asked for 20 Mbit/s and a
+     * return latency of 4 cycles and lost the stream for about 2.8 s at a time (buffers too small, presumably). */
+    gParams.expectedStreamBitRate = (UInt32)gBitrateMbit * 1000 * 1000;
+    gParams.clientPacketReturnLatencyInFireWireCycles = (UInt32)gReturnCycles;
     IOFireWireMultiIsochReceiveListener *l = ctl->createMultiIsochReceiveListener((UInt32)chan, rx_packet, NULL, &gParams);
     if (!l) {
         IOLog(LOGP "createMultiIsochReceiveListener(%d) failed\n", chan);
@@ -181,7 +198,7 @@ static int start_listening_locked(int chan)
     }
     gListener = l;
     gChannel = chan;
-    IOLog(LOGP "listening on channel %d, latency %d cycles\n", chan, gLatencyCycles);
+    IOLog(LOGP "listening on channel %d, latency %d cycles, %d Mbit/s, return %d cycles\n", chan, gLatencyCycles, gBitrateMbit, gReturnCycles);
     return 0;
 }
 
@@ -219,6 +236,32 @@ static int sysctl_latency SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
             sysctl_latency, "I", "listener interrupt latency in bus cycles (applies at the next listen)");
 
+static int sysctl_bitrate SYSCTL_HANDLER_ARGS
+{
+    (void)arg1; (void)arg2;
+    int v = gBitrateMbit;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 1 || v > 400) return EINVAL;
+    gBitrateMbit = v;
+    return 0;
+}
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, bitrate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+            sysctl_bitrate, "I", "expected stream bit rate in Mbit/s (applies at the next listen)");
+
+static int sysctl_return SYSCTL_HANDLER_ARGS
+{
+    (void)arg1; (void)arg2;
+    int v = gReturnCycles;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 1 || v > 8000) return EINVAL;
+    gReturnCycles = v;
+    return 0;
+}
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, return_cycles, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+            sysctl_return, "I", "packet return latency in bus cycles (applies at the next listen)");
+
 static int sysctl_reset SYSCTL_HANDLER_ARGS
 {
     (void)arg1; (void)arg2;
@@ -240,9 +283,12 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
     int n = 0;
     uint64_t pk = gPackets, dn = gDelayN;
     uint64_t secs = (gLastNs > gStartNs) ? (gLastNs - gStartNs) / 1000000000ULL : 0;
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "channel %d, latency %d cycles, %llu packets in %llu s (%llu no-data), %llu bytes\n",
-                  gChannel, gLatencyCycles, (unsigned long long)pk, (unsigned long long)secs,
-                  (unsigned long long)gEmpty, (unsigned long long)gBytes);
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "channel %d, latency %d cycles, %d Mbit/s, return %d cycles: %llu packets in %llu s (%llu no-data, %llu expected), %llu bytes\n",
+                  gChannel, gLatencyCycles, gBitrateMbit, gReturnCycles, (unsigned long long)pk, (unsigned long long)secs,
+                  (unsigned long long)gEmpty, (unsigned long long)((gLastNs > gStartNs) ? (gLastNs - gStartNs) / 125000ULL + 1 : 0),
+                  (unsigned long long)gBytes);
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "outages (no packet for 8 ms or more): %llu, %llu ms in all, longest %llu ms\n",
+                  (unsigned long long)gOutages, (unsigned long long)(gOutageNs / 1000000ULL), (unsigned long long)(gOutageMaxNs / 1000000ULL));
     n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "gap between packet callbacks: max %llu us; <125us %llu, <250 %llu, <500 %llu, <1ms %llu, <2ms %llu, <4ms %llu, <8ms %llu, >=8ms %llu\n",
                   (unsigned long long)(gGapMaxNs / 1000),
                   (unsigned long long)gHist[0], (unsigned long long)gHist[1], (unsigned long long)gHist[2],
@@ -265,6 +311,7 @@ SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, report, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 
 static struct sysctl_oid *const kOids[] = {
     &sysctl__debug_mbox3fw_listen, &sysctl__debug_mbox3fw_latency,
+    &sysctl__debug_mbox3fw_bitrate, &sysctl__debug_mbox3fw_return_cycles,
     &sysctl__debug_mbox3fw_reset, &sysctl__debug_mbox3fw_report,
 };
 
@@ -276,7 +323,7 @@ extern "C" kern_return_t Mbox3FW_start(kmod_info_t *, void *)
     if (!gLock) return KERN_FAILURE;
     sysctl_register_oid(&sysctl__debug_mbox3fw);
     for (unsigned i = 0; i < sizeof kOids / sizeof kOids[0]; i++) sysctl_register_oid(kOids[i]);
-    IOLog(LOGP "loaded (stage 1: receive timing test, idle until debug.mbox3fw.listen is set)\n");
+    IOLog(LOGP "loaded (stage 1: receive timing test 0.5.0d2, idle until debug.mbox3fw.listen is set)\n");
     return KERN_SUCCESS;
 }
 
