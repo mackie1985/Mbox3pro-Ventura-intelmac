@@ -59,7 +59,7 @@
 #define M3_OUT_SAFETY 192u             /* CoreAudio may not write closer than this to "now" */
 #define M3_IN_SAFETY_FOR(rate) (192u * M3_RATE_MULT(rate))
 #define M3_IN_SAFETY 192u
-#define M3_OUT_SLACK 128u              /* extra lead of the output write cursor over what CoreAudio needs, frames at 44.1 / 48 kHz (tune.sh, 4th argument) */
+#define M3_OUT_SLACK 256u              /* extra lead (256: no late writes at buffer 128 with a DAW recording, 128 left 448 late frames) of the output write cursor over what CoreAudio needs, frames at 44.1 / 48 kHz (tune.sh, 4th argument) */
 #define M3_NOM_LEAD_FOR(rate) (1024 * (int)M3_RATE_MULT(rate))
 #define M3_NOM_LEAD 1024               /* where the plug-in puts its write cursor relative to the daemon's read position when it has lost it */
 #define M3_MAX_LEAD 16384              /* a lead beyond this is not a lead (half the ring) */
