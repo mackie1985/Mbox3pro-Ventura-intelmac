@@ -69,6 +69,16 @@ build/mbox3d: daemon/mbox3d.c daemon/ctlserver.c daemon/ctlserver.h driver/proto
 	$(CC) -std=gnu11 -Wall -Wextra -O2 -g -Ilib -Idaemon -o $@ daemon/mbox3d.c daemon/ctlserver.c build/libmbox3.a \
 	  -framework IOKit -framework CoreFoundation
 
+# macOS only: the mixer app (the control panel in a window of its own; closing the window quits it).
+.PHONY: mixer
+mixer: build/Mbox3Mixer.app
+
+build/Mbox3Mixer.app: mixer/MixerApp.m mixer/Info.plist VERSION
+	mkdir -p $@/Contents/MacOS
+	$(CC) -fobjc-arc -Wall -Wextra -O2 -o $@/Contents/MacOS/Mbox3Mixer mixer/MixerApp.m \
+	  -framework Cocoa -framework WebKit
+	sed "s/@VERSION@/$$(cat VERSION)/" mixer/Info.plist > $@/Contents/Info.plist
+
 build/m3_shm_check: tools/m3_shm_check.c driver/proto.h
 	@mkdir -p build
 	$(CC) -std=gnu11 -Wall -Wextra -O2 -g -o $@ tools/m3_shm_check.c -lm
