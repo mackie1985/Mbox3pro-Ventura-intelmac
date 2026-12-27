@@ -483,8 +483,8 @@ static void *pump_thread(void *arg)
         }
         {
             int extra = (int)g_prefill - (int)g_queue;
-            /* the (prefill - queue) part only exists in ring mode. Direct mode: frames + safety + slack 256 alone was
-             * measured clean (Pro Tools at buffer 64, no dropouts, round trip about 1280 at 128 with look-ahead 48) */
+            /* the (prefill - queue) part only exists in ring mode. Direct mode: frames + safety + slack alone was
+             * measured clean (round trip about 1050 at 128 with look-ahead 24 and slack 128) */
             if (extra < 0 || g_direct) extra = 0;
             atomic_store(&g_shm->out_lead_extra, (uint32_t)extra + g_slack_base * M3_RATE_MULT(g_rate));
             /* what the plug-in reports: the prefill only exists in ring mode; the look-ahead part follows AHEAD */

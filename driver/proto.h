@@ -53,7 +53,7 @@
 #define M3_QUEUE_FRAMES 320u            /* what the pump keeps queued in the library; the daemon takes frame T when the device
                                            clock is at T + (prefill - queue), the time CoreAudio has to deliver it */
 #define M3_TX_AHEAD_SLOTS 64u           /* send look-ahead in slots of 125 us (5.5 frames each) in ring mode */
-#define M3_TX_AHEAD_SLOTS_DIRECT 48u    /* the same in direct mode (6 ms; the IO thread's longest pause measured 4.5 ms with ProcessType Interactive) */
+#define M3_TX_AHEAD_SLOTS_DIRECT 24u    /* the same in direct mode (3 ms; the IO thread wakes on the 1 ms send reports, longest pause measured 1.8 ms) */
 #define M3_OUT_LATENCY_FOR(rate) (M3_PREFILL_FRAMES * M3_RATE_MULT(rate) + (rate) * 384u / 44100u)  /* 768 at 44100; the look-ahead part is 64 x 5.5 + about 32 frames of converters */
 #define M3_OUT_LATENCY M3_OUT_LATENCY_FOR(44100u)
 #define M3_OUT_LATENCY_DIRECT_FOR(rate) ((rate) * 384u / 44100u)  /* direct mode: no prefill, the look-ahead and the converters only */
@@ -64,7 +64,7 @@
 #define M3_OUT_SAFETY 192u             /* CoreAudio may not write closer than this to "now" */
 #define M3_IN_SAFETY_FOR(rate) (192u * M3_RATE_MULT(rate))
 #define M3_IN_SAFETY 192u
-#define M3_OUT_SLACK 256u              /* extra lead (256: no late writes at buffer 128 with a DAW recording, 128 left 448 late frames) of the output write cursor over what CoreAudio needs, frames at 44.1 / 48 kHz (tune.sh, 4th argument) */
+#define M3_OUT_SLACK 128u              /* extra lead (128: no late writes once the IO thread wakes on the 1 ms send reports; 256 was needed with the 2 ms timer) of the output write cursor over what CoreAudio needs, frames at 44.1 / 48 kHz (tune.sh, 4th argument) */
 #define M3_NOM_LEAD_FOR(rate) (1024 * (int)M3_RATE_MULT(rate))
 #define M3_NOM_LEAD 1024               /* where the plug-in puts its write cursor relative to the daemon's read position when it has lost it */
 #define M3_MAX_LEAD 16384              /* a lead beyond this is not a lead (half the ring) */
