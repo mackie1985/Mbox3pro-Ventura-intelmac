@@ -28,7 +28,7 @@ jobs:
           for f in IOFireWireMultiIsochReceive.h IOFireWireController.h IOFireWireBus.h IOFWDCLPool.h IOFWDCL.h IOFWLocalIsochPort.h IOFWIsochChannel.h IOFWDCLProgram.h; do
             echo "===== $f"; grep -v '^[[:space:]]*$' "$K/$f"
           done > build-headers.txt
-          wc -l build-headers.txt
+          cat build-headers.txt
       - uses: actions/upload-artifact@v4
         with:
           name: fw-headers
