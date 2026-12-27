@@ -45,8 +45,9 @@
 #define FILL_PATTERN 0xdeadbeefu
 
 #define TX_AHEAD_DEFAULT 224           /* audio is put into a slot this many slots (28 ms) before it is sent */
-#define TX_AHEAD_MIN 48
+#define TX_AHEAD_MIN 24
 #define TX_AHEAD_MAX 480               /* the ring has 640 slots; the refill needs the rest */
+#define TX_CB_EVERY 8                  /* the hardware reports sent slots every 8 slots (1 ms); the IO thread wakes on that report */
 #define TX_SLOTS 640                   /* one lap of the packet pattern: 441 data packets at 44.1 kHz, 480 at 48 kHz */
 #define TX_BLOCK_BYTES 36              /* 8 PCM + 1 MIDI quadlet */
 #define TX_NODATA_BYTES 8
@@ -676,9 +677,9 @@ static int tx_begin(mbox3 *m)
         dcls[s] = d;
     }
     (*m->tx_pool)->SetDCLBranch(dcls[TX_SLOTS - 1], dcls[0]);
-    for (unsigned s = 15; s < TX_SLOTS; s += 16) {
+    for (unsigned s = TX_CB_EVERY - 1; s < TX_SLOTS; s += TX_CB_EVERY) {
         (*m->tx_pool)->SetDCLCallback(dcls[s], on_slot_cb);
-        for (unsigned j = s - 15; j <= s; j++) (*m->tx_pool)->AppendDCLUpdateList(dcls[s], dcls[j]);
+        for (unsigned j = s + 1 - TX_CB_EVERY; j <= s; j++) (*m->tx_pool)->AppendDCLUpdateList(dcls[s], dcls[j]);
     }
 
     uint32_t ct = 0;
@@ -730,7 +731,7 @@ static void tx_end(mbox3 *m)
 
 /* Refill, in transmission order, every slot the hardware has sent, then put
  * audio into the slots that are about to go out. Completions are reported in
- * groups of 16 slots, so the audio is added cfg.tx_ahead_slots (224 by default) slots ahead of the
+ * groups of TX_CB_EVERY (8) slots, so the audio is added cfg.tx_ahead_slots (224 by default) slots ahead of the
  * last reported one. A slot that went out before it could be filled counts as
  * an underrun and was sent as silence. */
 static void tx_service(mbox3 *m, bool consume)
@@ -983,7 +984,7 @@ void mbox3_make_thread_realtime(unsigned period_us)
 static void *io_thread(void *arg)
 {
     mbox3 *m = arg;
-    mbox3_make_thread_realtime(2000);   /* a stall here is a dropout in the audio */
+    mbox3_make_thread_realtime(1000);   /* a stall here is a dropout in the audio; woken every 1 ms */
     IOFireWireLibDeviceRef dev = dice_device();
     (*dev)->AddCallbackDispatcherToRunLoop(dev, CFRunLoopGetCurrent());
     (*dev)->AddIsochCallbackDispatcherToRunLoop(dev, CFRunLoopGetCurrent());
@@ -1025,7 +1026,9 @@ static void *io_thread(void *arg)
 
         if (state == ST_WARMUP || state == ST_RUN) {
             uint64_t ta = now_ns();
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, false);
+            /* wake on the hardware's completion report (every TX_CB_EVERY slots), not on a 2 ms timer: the
+             * timeout only covers a missed report */
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true);
             uint64_t tb = now_ns();
             note_gap(m);
             bool run = state == ST_RUN;

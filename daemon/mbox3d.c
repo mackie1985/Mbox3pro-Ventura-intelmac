@@ -132,7 +132,7 @@ static void load_conf(void)
     while (fscanf(f, "%31s %u", key, &v) == 2) {
         if (!strcmp(key, "prefill") && v >= 256 && v <= 4096) g_prefill_base = v;
         else if (!strcmp(key, "queue") && v >= 128 && v <= 4096) g_queue_base = v;
-        else if (!strcmp(key, "ahead") && v >= 48 && v <= 480) g_ahead = v;
+        else if (!strcmp(key, "ahead") && v >= 24 && v <= 480) g_ahead = v;
         else if (!strcmp(key, "slack") && v <= 2048) g_slack_base = v;
         else if (!strcmp(key, "direct") && v <= 1) g_direct = v;
     }
