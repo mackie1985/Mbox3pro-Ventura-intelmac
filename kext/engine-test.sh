@@ -32,7 +32,9 @@ report)
 esac
 
 echo "macOS $(sw_vers -productVersion); kext $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$here/Mbox3FW.kext/Contents/Info.plist")"
-grep -aq "kernel engine mode" /usr/local/libexec/mbox3d 2>/dev/null || \
+# LC_ALL=C: with a UTF-8 locale, grep can miss text inside a binary file
+LC_ALL=C grep -aq "kernel engine mode" /usr/local/libexec/mbox3d 2>/dev/null || \
+  pkgutil --pkg-info com.mbox3pro.driver 2>/dev/null | grep -q 'version: .*kext' || \
   { echo "The installed daemon has no kernel engine mode: install the exp/kext package first."; exit 1; }
 if ! cmp -s "$here/Mbox3FW.kext/Contents/MacOS/Mbox3FW" "$DST/Contents/MacOS/Mbox3FW" 2>/dev/null; then
   kmutil unload -b "$ID" >/dev/null 2>&1
