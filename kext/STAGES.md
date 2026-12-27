@@ -58,3 +58,10 @@ stays silent (nothing sets up routing).
   trip (2 x buffer + 194) should match the measurement (expected about 450 at buffer 128). The report now also shows how
   close input reads come to the received frames. `sudo sh engine-test.sh tune OUT IN [OUTLAT INLAT]` changes the values
   without a new build.
+- 0.6.0d4 measured: round trip 447 at buffer 128 (reported 450) and 319 at buffer 64 (reported 322); 319 again after
+  69 minutes at buffer 64 with send 0 late, 0 late writes or reads (closest output write 20 frames ahead, closest
+  input read 40 behind). The output offset stays at 48 (the user's choice); `tune` widens it without a rebuild.
+- 0.7.0d1 (with package 0.5.0-kext.4): 48, 88.2 and 96 kHz. The kext offers all four rates; when CoreAudio picks
+  another one, the kext records it (sysctl debug.mbox3fw.req_rate) and the daemon restarts the device and the engine
+  at that rate, so "Mbox 3 Pro (kernel)" goes away for a moment and comes back at the new rate. The offsets and
+  latencies are kept as time (frames at 44.1 kHz, scaled with the rate).

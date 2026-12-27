@@ -856,7 +856,6 @@ static IOFireWireLibRemoteIsochPortRef k_host_port(IOFireWireLibDeviceRef dev, b
 static int kernel_begin(mbox3 *m)
 {
     IOFireWireLibDeviceRef dev = dice_device();
-    if (g_rate != 44100) { LOG("kernel engine: only 44.1 kHz in this version"); return -1; }
     m->k_rx_chan = m->k_tx_chan = 0xffffffffu;
 
     m->rx_ch = (*dev)->CreateIsochChannel(dev, true, rx_chan_payload(), kFWSpeed400MBit, CFUUIDGetUUIDBytes(kIOFireWireIsochChannelInterfaceID));

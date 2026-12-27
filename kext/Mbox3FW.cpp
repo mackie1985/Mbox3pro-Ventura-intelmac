@@ -11,6 +11,7 @@
  *
  * Output: the send ring has 640 slots (80 ms, one per bus cycle). At 44.1 kHz 441 of them carry 8 frames each
  * (blocking mode), so the sample buffer is one lap = 3528 frames and frame f always sits in the same slot.
+ * 48 kHz: 480 data slots, 3840 frames; 88.2 / 96 kHz: the same packet pattern with 16 frames per packet (7056 / 7680).
  * clipOutputSamples converts float to AM824 directly into those slots. After a slot has gone out its header is
  * rewritten for the next lap (data block counter, SYT) and its audio is set to silence.
  * Input: received packets are decoded in the receive callbacks into the input sample buffer, placed by the bus
@@ -20,7 +21,8 @@
  * Nothing attaches at boot: there are no IOKitPersonalities. The daemon starts and stops the engine through the
  * sysctl debug.mbox3fw.engine (root only). Statistics: sysctl debug.mbox3fw.report.
  *
- * 44.1 kHz only in this version.
+ * Rates: 44.1, 48, 88.2 and 96 kHz. The rate is fixed while the DMA runs; when CoreAudio asks for another one,
+ * the kext records it (sysctl debug.mbox3fw.req_rate) and the daemon restarts the device and the engine at that rate.
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
@@ -46,27 +48,45 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.6.0d4 (stage 2: kernel audio engine, 44.1 kHz)"
+#define KEXT_STAGE "0.7.0d1 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
 enum {
-    RATE = 44100,
     CH = 8,
-    BPP = 8,                          /* frames per data packet up to 48 kHz */
     BLOCK_BYTES = 36,                 /* 8 PCM quadlets + 1 MIDI quadlet */
     TX_SLOTS = 640,                   /* 80 ms of bus cycles */
-    TX_STRIDE = 304,                  /* what the channel reserves per packet */
-    TX_DATA_BYTES = 8 + BPP * BLOCK_BYTES,   /* 296 */
     TX_NODATA_BYTES = 8,
     TX_CB_EVERY = 8,                  /* send completion report every 1 ms */
-    DATA_PER_LAP = RATE * 8 / (100 * BPP),   /* 441 */
-    NFRAMES = DATA_PER_LAP * BPP,     /* 3528: the sample buffer, one lap */
     RX_PACKETS = 512,                 /* 64 ms */
-    RX_PAYLOAD = 512,
-    RX_STRIDE = 4 + RX_PAYLOAD,
     RX_CB_EVERY = 4,                  /* receive callback every 0.5 ms */
+    MAX_DATA_PER_LAP = 480,           /* 48 / 96 kHz */
+    MAX_NFRAMES = 480 * 16,           /* 96 kHz: the largest sample buffer */
 };
+
+/* geometry of the current rate; changed only while the DMA is stopped (set_geometry) */
+static uint32_t RATE = 44100;
+static unsigned BPP = 8;              /* frames per data packet: 8 up to 48 kHz, 16 at 88.2 / 96 kHz */
+static unsigned DATA_PER_LAP = 441;   /* data packets per lap: 441 or 480 */
+static unsigned NFRAMES = 3528;       /* the sample buffer, one lap */
+static unsigned TX_STRIDE = 304;      /* what the channel reserves per packet: 304 or 592 */
+static unsigned TX_DATA_BYTES = 296;  /* 8 + BPP x 36 */
+static unsigned RX_PAYLOAD = 512;     /* 512 or 1024, as the daemon reserves */
+static unsigned RX_STRIDE = 516;
+
+static bool rate_ok(uint32_t r) { return r == 44100 || r == 48000 || r == 88200 || r == 96000; }
+static unsigned rate_index(void) { return RATE == 96000 ? 4u : RATE == 88200 ? 3u : RATE == 48000 ? 2u : 1u; }
+static void set_geometry(uint32_t rate)
+{
+    RATE = rate;
+    BPP = rate > 48000 ? 16 : 8;
+    DATA_PER_LAP = rate * 8 / (100 * BPP);
+    NFRAMES = DATA_PER_LAP * BPP;
+    TX_STRIDE = BPP == 16 ? 592 : 304;
+    TX_DATA_BYTES = 8 + BPP * BLOCK_BYTES;
+    RX_PAYLOAD = BPP == 16 ? 1024 : 512;
+    RX_STRIDE = 4 + RX_PAYLOAD;
+}
 #define FILL_PATTERN 0xdeadbeefu
 
 static bool slot_is_data(unsigned s)
@@ -84,6 +104,9 @@ static int gOutOffset = 48;           /* frames CoreAudio keeps ahead of the sen
 static int gInOffset = 64;            /* frames CoreAudio keeps behind the receive position */
 static int gOutLatency = 41;          /* reported: SYT presentation offset + DA converter (measured, split evenly) */
 static int gInLatency = 41;           /* reported: AD converter (measured, split evenly) */
+/* the four values above are frames at 44.1 kHz; other rates use the same time (scaled with the rate) */
+static UInt32 at_rate(int v) { return (UInt32)(((uint64_t)v * RATE + 22050) / 44100); }
+static volatile uint32_t gReqRate;    /* the rate CoreAudio last asked for (0 = none); the daemon follows it */
 
 /* ------------------------------------------------------------------ state */
 
@@ -106,7 +129,7 @@ struct EngineState {
     volatile UInt32 rxTs[RX_PACKETS];
     uint32_t txLap[TX_SLOTS];
     uint16_t txLastCycle[TX_SLOTS];
-    uint16_t dslot[DATA_PER_LAP];     /* data packet k -> slot */
+    uint16_t dslot[MAX_DATA_PER_LAP]; /* data packet k -> slot */
     CbGroup txGroup[TX_SLOTS / TX_CB_EVERY];
     CbGroup rxGroup[RX_PACKETS / RX_CB_EVERY];
     unsigned txNext, rxNext;
@@ -238,7 +261,8 @@ static void tx_header(EngineState *e, unsigned s, uint32_t lap, unsigned cycle)
         syt = (uint32_t)((((tick / 3072) & 0xf) << 12) | (tick % 3072));
     }
     put32(b, q0);
-    put32(b + 4, 0x90010000u | syt);  /* FMT AM824, FDF as the library sends below 88.2 kHz */
+    /* FMT AM824; FDF as the library sends it: 1 below 88.2 kHz, else the rate code */
+    put32(b + 4, (RATE > 48000 ? 0x90000000u | (rate_index() << 16) : 0x90010000u) | syt);
 }
 
 static void tx_silence(EngineState *e, unsigned s)
@@ -391,10 +415,10 @@ bool com_mbox3pro_Engine::initHardware(IOService *provider)
     setSampleRate(&sr);
     setNumSampleFramesPerBuffer(NFRAMES);
     setDescription("Mbox 3 Pro (kernel)");
-    setOutputSampleOffset((UInt32)gOutOffset);
-    setInputSampleOffset((UInt32)gInOffset);
-    setOutputSampleLatency((UInt32)gOutLatency);
-    setInputSampleLatency((UInt32)gInLatency);
+    setOutputSampleOffset(at_rate(gOutOffset));
+    setInputSampleOffset(at_rate(gInOffset));
+    setOutputSampleLatency(at_rate(gOutLatency));
+    setInputSampleLatency(at_rate(gInLatency));
     setClockIsStable(true);
     setRunEraseHead(true);
 
@@ -402,12 +426,15 @@ bool com_mbox3pro_Engine::initHardware(IOService *provider)
         CH, kIOAudioStreamSampleFormatLinearPCM, kIOAudioStreamNumericRepresentationSignedInt,
         24, 32, kIOAudioStreamAlignmentHighByte, kIOAudioStreamByteOrderLittleEndian, true, 0
     };
+    const UInt32 maxBytes = MAX_NFRAMES * CH * sizeof(int32_t);
     const UInt32 bytes = NFRAMES * CH * sizeof(int32_t);
-    if (!gOutBuf) gOutBuf = (int32_t *)IOMallocAligned(bytes, PAGE_SIZE);
-    if (!gInBuf) gInBuf = (int32_t *)IOMallocAligned(bytes, PAGE_SIZE);
+    if (!gOutBuf) gOutBuf = (int32_t *)IOMallocAligned(maxBytes, PAGE_SIZE);
+    if (!gInBuf) gInBuf = (int32_t *)IOMallocAligned(maxBytes, PAGE_SIZE);
     if (!gOutBuf || !gInBuf) return false;
-    bzero(gOutBuf, bytes);
-    bzero(gInBuf, bytes);
+    bzero(gOutBuf, maxBytes);
+    bzero(gInBuf, maxBytes);
+    /* all four rates are offered; picking another one in Audio MIDI Setup makes the daemon restart at it */
+    static const UInt32 kRates[] = { 44100, 48000, 88200, 96000 };
 
     IOAudioStream *out = new IOAudioStream;
     if (!out || !out->initWithAudioEngine(this, kIOAudioStreamDirectionOutput, 1, "Mbox 3 Pro out")) {
@@ -415,7 +442,7 @@ bool com_mbox3pro_Engine::initHardware(IOService *provider)
         return false;
     }
     out->setSampleBuffer(gOutBuf, bytes);
-    out->addAvailableFormat(&fmt, &sr, &sr);
+    for (unsigned i = 0; i < 4; i++) { IOAudioSampleRate o = { kRates[i], 0 }; out->addAvailableFormat(&fmt, &o, &o); }
     out->setFormat(&fmt);
     addAudioStream(out);
     out->release();
@@ -426,7 +453,7 @@ bool com_mbox3pro_Engine::initHardware(IOService *provider)
         return false;
     }
     in->setSampleBuffer(gInBuf, bytes);
-    in->addAvailableFormat(&fmt, &sr, &sr);
+    for (unsigned i = 0; i < 4; i++) { IOAudioSampleRate o = { kRates[i], 0 }; in->addAvailableFormat(&fmt, &o, &o); }
     in->setFormat(&fmt);
     addAudioStream(in);
     in->release();
@@ -474,7 +501,12 @@ IOReturn com_mbox3pro_Engine::performAudioEngineStop(void)
 
 IOReturn com_mbox3pro_Engine::performFormatChange(IOAudioStream *, const IOAudioStreamFormat *, const IOAudioSampleRate *newSampleRate)
 {
-    if (newSampleRate && newSampleRate->whole != RATE) return kIOReturnUnsupported;
+    if (!newSampleRate || newSampleRate->whole == RATE) return kIOReturnSuccess;
+    if (!rate_ok(newSampleRate->whole)) return kIOReturnUnsupported;
+    /* the DMA, the device clock and the stream format all change: the daemon sees this, stops the engine (the device
+     * goes away), sets the device to the new rate and starts the engine again, which publishes the device anew */
+    gReqRate = newSampleRate->whole;
+    IOLog(LOGP "CoreAudio asks for %u Hz; the daemon restarts the engine at that rate\n", (unsigned)newSampleRate->whole);
     return kIOReturnSuccess;
 }
 
@@ -675,7 +707,8 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     if ((r = e->rxPort->start()) != kIOReturnSuccess) { IOLog(LOGP "rx start: 0x%08x\n", r); dma_free(e); return EIO; }
     if ((r = e->txPort->start()) != kIOReturnSuccess) { IOLog(LOGP "tx start: 0x%08x\n", r); dma_free(e); return EIO; }
     gE = e;
-    IOLog(LOGP "DMA running: send on channel %u, receive on channel %u, node 0x%04x, SYT +%u cycles\n", txChan, rxChan, node, syt);
+    IOLog(LOGP "DMA running at %u Hz: send on channel %u, receive on channel %u, node 0x%04x, SYT +%u cycles\n",
+          (unsigned)RATE, txChan, rxChan, node, syt);
     return 0;
 }
 
@@ -738,10 +771,12 @@ static int sysctl_engine SYSCTL_HANDLER_ARGS
     if (q.version != 1) return EINVAL;
     IOLockLock(gLock);
     if (q.cmd == 1) {
-        if (q.rate != RATE || q.tx_chan > 63 || q.rx_chan > 63 || q.syt_latency < 2 || q.syt_latency > 10) err = EINVAL;
+        if (!rate_ok(q.rate) || q.tx_chan > 63 || q.rx_chan > 63 || q.syt_latency < 2 || q.syt_latency > 10) err = EINVAL;
         else {
             device_destroy();
             dma_stop();
+            set_geometry(q.rate);     /* nothing runs now: the callbacks only run with the DMA */
+            gReqRate = q.rate;
             err = dma_start(q.node, q.tx_chan, q.rx_chan, q.syt_latency);
             if (!err) err = device_create();
             if (err) { device_destroy(); dma_stop(); }
@@ -766,6 +801,15 @@ static int sysctl_rx_frames SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, rx_frames, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
             sysctl_rx_frames, "Q", "frames received from the device since the engine started");
+
+static int sysctl_req_rate SYSCTL_HANDLER_ARGS
+{
+    (void)arg1; (void)arg2; (void)oidp;
+    int v = (int)gReqRate;
+    return SYSCTL_OUT(req, &v, sizeof v);
+}
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, req_rate, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+            sysctl_req_rate, "I", "the sample rate CoreAudio last asked for (0 = none yet)");
 
 static int int_setting(struct sysctl_oid *oidp, struct sysctl_req *req, int *var, int lo, int hi)
 {
@@ -795,10 +839,11 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
     IOLockLock(gLock);
     EngineState *e = gE;
     n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "Mbox3FW %s\n", KEXT_STAGE);
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "settings: out offset %d, in offset %d, reported latency out %d / in %d frames\n",
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "settings (frames at 44.1 kHz, the same time at other rates): out offset %d, in offset %d, reported latency out %d / in %d\n",
                   gOutOffset, gInOffset, gOutLatency, gInLatency);
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "reported to CoreAudio: round trip = 2 x buffer + %d frames (applies when the audio device is next created)\n",
-                  gOutOffset + gInOffset + gOutLatency + gInLatency);
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "rate %u Hz (CoreAudio asked for %u); reported to CoreAudio: round trip = 2 x buffer + %u frames (applies when the audio device is next created)\n",
+                  (unsigned)RATE, (unsigned)gReqRate,
+                  (unsigned)(at_rate(gOutOffset) + at_rate(gInOffset) + at_rate(gOutLatency) + at_rate(gInLatency)));
     if (!e) {
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "engine: stopped (the daemon starts it with \"engine 1\" in /var/db/mbox3d.conf)\n");
     } else {
@@ -848,7 +893,7 @@ static int sysctl_reset SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, reset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_reset, "I", "write 1 to clear the minimums and error counts");
 
 static struct sysctl_oid *const kOids[] = {
-    &sysctl__debug_mbox3fw_engine, &sysctl__debug_mbox3fw_rx_frames,
+    &sysctl__debug_mbox3fw_engine, &sysctl__debug_mbox3fw_rx_frames, &sysctl__debug_mbox3fw_req_rate,
     &sysctl__debug_mbox3fw_out_offset, &sysctl__debug_mbox3fw_in_offset,
     &sysctl__debug_mbox3fw_out_latency, &sysctl__debug_mbox3fw_in_latency,
     &sysctl__debug_mbox3fw_report, &sysctl__debug_mbox3fw_reset,
@@ -879,7 +924,7 @@ extern "C" kern_return_t Mbox3FW_stop(kmod_info_t *, void *)
     IOLockUnlock(gLock);
     for (unsigned i = sizeof kOids / sizeof kOids[0]; i-- > 0;) sysctl_unregister_oid(kOids[i]);
     sysctl_unregister_oid(&sysctl__debug_mbox3fw);
-    const UInt32 bytes = NFRAMES * CH * sizeof(int32_t);
+    const UInt32 bytes = MAX_NFRAMES * CH * sizeof(int32_t);
     if (gOutBuf) { IOFreeAligned(gOutBuf, bytes); gOutBuf = NULL; }
     if (gInBuf) { IOFreeAligned(gInBuf, bytes); gInBuf = NULL; }
     IOSimpleLockFree(gTlLock);

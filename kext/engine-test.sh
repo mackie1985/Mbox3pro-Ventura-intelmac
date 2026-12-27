@@ -34,7 +34,7 @@ off)
 report)
   report; exit 0 ;;
 tune)
-  [ $# -ge 3 ] || { echo "usage: sudo sh engine-test.sh tune OUT IN [OUTLAT INLAT]   (0.6.0d4 defaults: 48 64 41 41)"; exit 1; }
+  [ $# -ge 3 ] || { echo "usage: sudo sh engine-test.sh tune OUT IN [OUTLAT INLAT]   (defaults: 48 64 41 41, frames at 44.1 kHz)"; exit 1; }
   sysctl -n debug.mbox3fw.report >/dev/null 2>&1 || { echo "Mbox3FW is not loaded: run 'sudo sh engine-test.sh' first"; exit 1; }
   sysctl -w debug.mbox3fw.out_offset="$2" debug.mbox3fw.in_offset="$3" || exit 1
   if [ $# -ge 5 ]; then sysctl -w debug.mbox3fw.out_latency="$4" debug.mbox3fw.in_latency="$5" || exit 1; fi
@@ -72,4 +72,4 @@ launchctl kickstart -k system/com.mbox3pro.driver.daemon
 sleep 10
 report
 echo
-echo "Now pick \"Mbox 3 Pro (kernel)\" in Audio MIDI Setup (44.1 kHz) and play something."
+echo "Now pick \"Mbox 3 Pro (kernel)\" in Audio MIDI Setup and play something (any of 44.1, 48, 88.2 or 96 kHz)."
