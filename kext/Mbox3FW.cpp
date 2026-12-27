@@ -92,6 +92,9 @@ struct EngineState {
     uint8_t *txBuf, *rxBuf;
     IOFWDCLPool *txPool, *rxPool;
     IOFWLocalIsochPort *txPort, *rxPort;
+    OSSet *txSet, *rxSet;             /* the DCLs of each program (the pool's update sets) */
+    IOFireWireBus::DCLTaskInfoAux txAux, rxAux;   /* kept for the life of the ports */
+    IOFireWireBus::DCLTaskInfo txInfo, rxInfo;
     IOFWDCL *txDcl[TX_SLOTS];
     IOFWDCL *rxDcl[RX_PACKETS];
     volatile UInt32 txTs[TX_SLOTS];
@@ -532,6 +535,8 @@ static void dma_free(EngineState *e)
     if (e->txPort) { e->txPort->stop(); e->txPort->releasePort(); e->txPort->release(); }
     if (e->rxPort) { e->rxPort->stop(); e->rxPort->releasePort(); e->rxPort->release(); }
     if (e->txPool) e->txPool->release();
+    if (e->txSet) e->txSet->release();
+    if (e->rxSet) e->rxSet->release();
     if (e->rxPool) e->rxPool->release();
     if (e->txMap) e->txMap->release();
     if (e->rxMap) e->rxMap->release();
@@ -580,12 +585,15 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     e->ctl->getCycleTime(ct);
     unsigned base = (((ct >> 12) & 0x1fff) + 1600) % 8000;
     for (unsigned s = 0; s < TX_SLOTS; s++) { tx_header(e, s, 0, (base + s) % 8000); tx_silence(e, s); }
+    e->txSet = OSSet::withCapacity(TX_SLOTS);
+    e->rxSet = OSSet::withCapacity(RX_PACKETS);
+    if (!e->txSet || !e->rxSet) { dma_free(e); return ENOMEM; }
     e->txPool = e->ctl->createDCLPool(TX_SLOTS);
     if (!e->txPool) { IOLog(LOGP "tx: DCL pool\n"); dma_free(e); return EIO; }
     e->txPool->setCurrentTagAndSync(1, 0);
     for (unsigned s = 0; s < TX_SLOTS; s++) {
         IOVirtualRange r = { (IOVirtualAddress)(e->txBuf + (size_t)s * TX_STRIDE), (IOByteCount)(slot_is_data(s) ? TX_DATA_BYTES : TX_NODATA_BYTES) };
-        IOFWSendDCL *d = e->txPool->appendSendDCL(NULL, 1, &r);
+        IOFWSendDCL *d = e->txPool->appendSendDCL(e->txSet, 1, &r);
         if (!d) { IOLog(LOGP "tx: send DCL %u\n", s); dma_free(e); return EIO; }
         d->setTimeStampPtr((UInt32 *)&e->txTs[s]);
         d->setFlags(IOFWDCL::kDynamic | IOFWDCL::kUpdateBeforeCallback);
@@ -603,7 +611,7 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     if (!e->rxPool) { IOLog(LOGP "rx: DCL pool\n"); dma_free(e); return EIO; }
     for (unsigned i = 0; i < RX_PACKETS; i++) {
         IOVirtualRange r = { (IOVirtualAddress)(e->rxBuf + (size_t)i * RX_STRIDE), (IOByteCount)RX_STRIDE };
-        IOFWReceiveDCL *d = e->rxPool->appendReceiveDCL(NULL, 4, 1, &r);
+        IOFWReceiveDCL *d = e->rxPool->appendReceiveDCL(e->rxSet, 4, 1, &r);
         if (!d) { IOLog(LOGP "rx: receive DCL %u\n", i); dma_free(e); return EIO; }
         d->setTimeStampPtr((UInt32 *)&e->rxTs[i]);
         d->setFlags(IOFWDCL::kDynamic | IOFWDCL::kUpdateBeforeCallback);
@@ -617,16 +625,12 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     }
 
     /* ports */
-    IOFireWireBus::DCLTaskInfoAux txAux, rxAux;
-    bzero(&txAux, sizeof txAux); bzero(&rxAux, sizeof rxAux);
-    txAux.version = 0; txAux.u.v0.bufferMemoryMap = e->txMap;
-    rxAux.version = 0; rxAux.u.v0.bufferMemoryMap = e->rxMap;
-    IOFireWireBus::DCLTaskInfo txInfo, rxInfo;
-    bzero(&txInfo, sizeof txInfo); bzero(&rxInfo, sizeof rxInfo);
-    txInfo.auxInfo = &txAux; rxInfo.auxInfo = &rxAux;
+    e->txAux.version = 0; e->txAux.u.v0.bufferMemoryMap = e->txMap;
+    e->rxAux.version = 0; e->rxAux.u.v0.bufferMemoryMap = e->rxMap;
+    e->txInfo.auxInfo = &e->txAux; e->rxInfo.auxInfo = &e->rxAux;
 
-    e->rxPort = e->ctl->createLocalIsochPort(false, e->rxPool->getProgram(), &rxInfo, 0, 0, 0);
-    e->txPort = e->ctl->createLocalIsochPort(true, e->txPool->getProgram(), &txInfo, 0, 0, 0);
+    e->rxPort = e->ctl->createLocalIsochPort(false, e->rxPool->getProgram(), &e->rxInfo, 0, 0, 0);
+    e->txPort = e->ctl->createLocalIsochPort(true, e->txPool->getProgram(), &e->txInfo, 0, 0, 0);
     if (!e->rxPort || !e->txPort) { IOLog(LOGP "createLocalIsochPort failed\n"); dma_free(e); return EIO; }
     IOReturn r;
     if ((r = e->rxPort->allocatePort(kFWSpeed400MBit, rxChan)) != kIOReturnSuccess) {

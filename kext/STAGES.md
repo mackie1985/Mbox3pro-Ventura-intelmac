@@ -38,3 +38,13 @@ stays silent (nothing sets up routing).
    - First 44.1 kHz only; then 48 / 88.2 / 96.
 3. Tighten the sample offset and measure with RTL Utility against v0.4.1.
 4. Decide about the package (kext optional, uninstall, OCLP notes).
+
+## Trying stage 2 (0.6.0d1)
+
+1. Install the package from the exp/kext Build run (Mbox3-pkg, version 0.5.0-kext.1): a daemon with the
+   kernel engine mode; otherwise the same as v0.4.1.
+2. From the Kext probe run (Mbox3FW-kext): `sudo sh engine-test.sh`. The first time a new kext build needs
+   approval in Privacy & Security and a restart, then run it again.
+3. Pick "Mbox 3 Pro (kernel)" in Audio MIDI Setup (44.1 kHz). The old "Mbox 3 Pro" device stays silent in this mode.
+4. `sudo sh engine-test.sh report` shows the kext's counters; `sudo sh engine-test.sh off` goes back
+   (also the first thing to do after a panic: the kext is not loaded at boot, but the daemon would wait for it).
