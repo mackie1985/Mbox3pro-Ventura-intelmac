@@ -1,0 +1,39 @@
+name: Kext probe
+
+# Experiment for the kernel-driver track (branch exp/kext only): what the macOS SDK on the runner offers for an
+# IOKit kext that uses IOFireWireFamily, and whether a minimal kext compiles and links. Nothing is installed.
+on:
+  push:
+    branches: [ 'exp/kext*' ]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: SDK headers
+        run: |
+          sdk=$(xcrun --show-sdk-path); echo "SDK $sdk ($(xcrun --show-sdk-version))"
+          K="$sdk/System/Library/Frameworks/Kernel.framework/Headers"
+          ls -d "$K" || true
+          echo "--- IOKit/firewire"; ls "$K/IOKit/firewire" 2>&1 | head -100
+          echo "--- IOKit/audio";    ls "$K/IOKit/audio" 2>&1 | head -60
+          echo "--- IOKit/avc";      ls "$K/IOKit/avc" 2>&1 | head -40
+          ls /Library/Developer/KDKs 2>&1 || true
+          xcodebuild -showsdks || true
+      - name: Kexts on the runner
+        run: |
+          for k in IOFireWireFamily IOAudioFamily IOAVCFamily IOFireWireAVC; do
+            p=/System/Library/Extensions/$k.kext
+            printf '%s: ' "$k"; /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$p/Contents/Info.plist" 2>&1 || true
+            /usr/libexec/PlistBuddy -c 'Print :OSBundleCompatibleVersion' "$p/Contents/Info.plist" 2>&1 || true
+          done
+          kmutil showloaded 2>/dev/null | grep -i -E 'firewire|audio' || true
+      - name: Build the minimal kext
+        run: sh kext/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Mbox3FW-kext
+          path: build/kext
+          if-no-files-found: warn
