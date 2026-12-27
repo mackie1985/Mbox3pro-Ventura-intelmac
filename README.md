@@ -112,7 +112,7 @@ Choose **Mbox 3 Pro** as the output / input device in System Settings or in your
 
 The control panel (open `http://127.0.0.1:47310/` in a browser on the same Mac): mixer, level meters, reverb settings, 48 V phantom power.
 
-The control panel language follows the browser (English, or Japanese when the browser language is Japanese).
+The control panel is in English. From v0.4.0 it also opens as an app: Mbox3Mixer in the Applications folder.
 
 ## Troubleshooting
 

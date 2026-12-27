@@ -134,9 +134,7 @@ static NSString *const kHeightJS =
 /* the daemon is not there (yet): say so and try again every 2 s */
 - (void)showNotRunning
 {
-    BOOL ja = [[[NSLocale preferredLanguages] firstObject] hasPrefix:@"ja"];
-    NSString *msg = ja ? @"ドライバにつながりません。Mbox 3 Pro の電源とケーブルを確かめてください。つながると自動でミキサーが開きます。"
-                       : @"Cannot reach the driver. Check that the Mbox 3 Pro is on and connected; the mixer opens by itself once it is.";
+    NSString *msg = @"Cannot reach the driver. Check that the Mbox 3 Pro is on and connected; the mixer opens by itself once it is.";
     NSString *html = [NSString stringWithFormat:
         @"<html><body style='font:15px -apple-system;color:#888;background:#141414;display:flex;align-items:center;justify-content:center;height:90vh'>"
         @"<p>%@</p></body></html>", msg];

@@ -170,16 +170,9 @@ const I18N = {
        cancel:"Cancel", phOn:"Turn on", offTitle:"Not connected to the Mbox 3 Pro",
        offText:"Waiting for the daemon to open the device. Check the power and the cable; this page recovers by itself once it is connected.",
        writeFail:"Write failed: ", linkTip:"Stereo link", locked:"clock locked", unlocked:"waiting for lock", disc:"not connected",
-       nodaemon:"cannot reach the daemon", resetDone:"Out 1–8 / Phones reset to 0 dB", rvOn:"ON", rvOff:"OFF"},
-  ja: {connecting:"接続中…", reset:"出力を初期化", inhint:"入力は Out 1–2 と Phones A/B に同時に送られます", rowin:"入力 INPUT", rowout:"出力 OUTPUT",
-       note:"フェーダーは 0 dB = 0x4000（実機で未検証の推定値）。ダブルクリックで 0 dB に戻ります。",
-       phTitle:"48V ファンタム電源をオンにしますか？", phText:"リボンマイクや不平衡の機材をつないでいると壊れることがあります。つないでいる機材を確認してください。",
-       cancel:"キャンセル", phOn:"オンにする", offTitle:"Mbox 3 Pro に接続していません",
-       offText:"デーモンがデバイスを開くのを待っています。電源とケーブルを確認してください。つながり次第、自動で戻ります。",
-       writeFail:"書き込み失敗: ", linkTip:"ステレオリンク", locked:"クロック同期", unlocked:"同期待ち", disc:"未接続",
-       nodaemon:"デーモンに接続できません", resetDone:"Out 1–8 / Phones を初期状態（0 dB）に戻しました", rvOn:"ON", rvOff:"OFF"}
+       nodaemon:"cannot reach the daemon", resetDone:"Out 1–8 / Phones reset to 0 dB", rvOn:"ON", rvOff:"OFF"}
 };
-const LANG = /^ja/i.test(navigator.language||"") ? "ja" : "en";
+const LANG = "en";   /* English only (v0.4.0) */
 const tr = k => I18N[LANG][k];
 document.documentElement.lang = LANG;
 document.querySelectorAll("[data-i]").forEach(e => { e.textContent = tr(e.dataset.i); });
