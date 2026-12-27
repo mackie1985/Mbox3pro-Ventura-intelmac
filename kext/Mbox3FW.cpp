@@ -46,7 +46,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.6.0d2 (stage 2: kernel audio engine, 44.1 kHz)"
+#define KEXT_STAGE "0.6.0d3 (stage 2: kernel audio engine, 44.1 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -130,6 +130,7 @@ struct EngineState {
     volatile uint64_t clipCalls, clipLate, convCalls, stamps;
     volatile int64_t clipAheadMin;
     volatile uint64_t txCbGapMaxNs, rxCbGapMaxNs, txCbLast, rxCbLast;
+    volatile uint32_t lastTxTs, lastRxTs;   /* raw, for checking the time stamp format */
 };
 
 static IOLock *gLock;                 /* sysctl start/stop and unload */
@@ -153,22 +154,24 @@ static uint64_t now_ns(void)
 static inline void put32(uint8_t *p, uint32_t v) { OSWriteBigInt32(p, 0, v); }
 static inline uint32_t get32(const uint8_t *p) { return OSReadBigInt32(p, 0); }
 
-/* cycle timer -> cycles within 128 s; extended against the last value seen */
+/* Bus time in cycles, extended past the wrap. The DCL time stamps carry only the low 3 bits of the cycle timer's
+ * seconds (0x0748c000: seconds 3, cycle 0x148), so everything here uses 8 s windows (64000 cycles), the cycle
+ * timer read with getCycleTime() included (0.6.0d2 used its 7 bits, which put the timeline off by whole seconds). */
+static const uint64_t kWin = 8ull * 8000;
+static inline uint64_t cyc8(uint32_t ct) { return (uint64_t)((ct >> 25) & 7) * 8000 + ((ct >> 12) & 0x1fff); }
 static uint64_t extend_raw(uint64_t lastAbs, uint32_t ct)
 {
-    uint64_t c = (uint64_t)((ct >> 25) & 0x7f) * 8000 + ((ct >> 12) & 0x1fff);
-    const uint64_t W = 128ull * 8000;
-    uint64_t base = lastAbs - (lastAbs % W);
-    uint64_t cand = base + c;
-    if (cand + W / 2 < lastAbs) cand += W;
-    else if (cand > lastAbs + W / 2) cand -= W;
+    uint64_t base = lastAbs - (lastAbs % kWin);
+    uint64_t cand = base + cyc8(ct);
+    if (cand + kWin / 2 < lastAbs) cand += kWin;
+    else if (cand > lastAbs + kWin / 2) cand -= kWin;
     return cand;
 }
 static uint64_t extend_cycle(EngineState *e, uint32_t ct)
 {
     if (!e->haveAbs) {
         e->haveAbs = 1;               /* start one window up: no underflow */
-        e->lastAbs = (uint64_t)((ct >> 25) & 0x7f) * 8000 + ((ct >> 12) & 0x1fff) + 128ull * 8000;
+        e->lastAbs = cyc8(ct) + kWin;
         return e->lastAbs;
     }
     uint64_t cand = extend_raw(e->lastAbs, ct);
@@ -260,6 +263,7 @@ static void tx_callback(void *refcon)
         uint32_t v = e->txTs[s];
         if (v == 0xffffffffu) break;
         e->txTs[s] = 0xffffffffu;
+        e->lastTxTs = v;
         unsigned cyc = (v >> 12) & 0x1fff;
         if (e->txLastCycle[s] != 0xffff) {
             unsigned d = (cyc + 8000 - e->txLastCycle[s]) % 8000;
@@ -322,6 +326,7 @@ static void rx_callback(void *refcon)
             e->rxData++;
             if (!e->rxAnchored && e->haveLap) {
                 uint32_t ts = e->rxTs[i];
+                e->lastRxTs = ts;
                 IOSimpleLockLock(gTlLock);
                 uint64_t abs = (ts != 0xffffffffu) ? extend_raw(e->lastAbs, ts) : e->lastAbs;
                 e->inPos = frame_at_cycle(e, abs);
@@ -793,8 +798,13 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "CoreAudio: %llu time stamps, %llu clip calls (%llu behind the send position), closest %lld frames ahead; %llu input reads\n",
                       (unsigned long long)e->stamps, (unsigned long long)e->clipCalls, (unsigned long long)e->clipLate,
                       (long long)(e->clipAheadMin == INT64_MAX ? 0 : e->clipAheadMin), (unsigned long long)e->convCalls);
-        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input position minus send position: %lld frames\n",
-                      (long long)((int64_t)e->inPos - (int64_t)current_frame(e)));
+        UInt32 ct = 0;
+        e->ctl->getCycleTime(ct);
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input position minus send position: %lld frames; send position %llu (lap %llu)\n",
+                      (long long)((int64_t)e->inPos - (int64_t)current_frame(e)), (unsigned long long)current_frame(e),
+                      (unsigned long long)e->lapIndex);
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "raw: last send stamp 0x%08x, receive anchor stamp 0x%08x, cycle timer 0x%08x\n",
+                      e->lastTxTs, e->lastRxTs, (unsigned)ct);
     }
     IOLockUnlock(gLock);
     if (n >= REPORT_BYTES) n = REPORT_BYTES - 1;

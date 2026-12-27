@@ -1239,7 +1239,7 @@ static void *io_thread(void *arg)
             }
             {   /* a stall of the IO thread is a dropout: say where the time went */
                 uint64_t te = now_ns();
-                if (state == ST_RUN && (tb - ta > 60000000ull || tc - tb > 60000000ull || td - tc > 60000000ull || te - td > 60000000ull))
+                if (state == ST_RUN && !kern && (tb - ta > 60000000ull || tc - tb > 60000000ull || td - tc > 60000000ull || te - td > 60000000ull))
                     LOG("IO thread stall: run loop %.0f ms, receive %.0f ms, send %.0f ms, status/other %.0f ms",
                         (double)(tb - ta) / 1e6, (double)(tc - tb) / 1e6, (double)(td - tc) / 1e6, (double)(te - td) / 1e6);
             }
