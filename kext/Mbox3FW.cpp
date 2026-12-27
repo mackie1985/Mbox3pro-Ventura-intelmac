@@ -240,20 +240,20 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
     int n = 0;
     uint64_t pk = gPackets, dn = gDelayN;
     uint64_t secs = (gLastNs > gStartNs) ? (gLastNs - gStartNs) / 1000000000ULL : 0;
-    n += snprintf(buf + n, REPORT_BYTES - n, "channel %d, latency %d cycles, %llu packets in %llu s (%llu no-data), %llu bytes\n",
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "channel %d, latency %d cycles, %llu packets in %llu s (%llu no-data), %llu bytes\n",
                   gChannel, gLatencyCycles, (unsigned long long)pk, (unsigned long long)secs,
                   (unsigned long long)gEmpty, (unsigned long long)gBytes);
-    n += snprintf(buf + n, REPORT_BYTES - n, "gap between packet callbacks: max %llu us; <125us %llu, <250 %llu, <500 %llu, <1ms %llu, <2ms %llu, <4ms %llu, <8ms %llu, >=8ms %llu\n",
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "gap between packet callbacks: max %llu us; <125us %llu, <250 %llu, <500 %llu, <1ms %llu, <2ms %llu, <4ms %llu, <8ms %llu, >=8ms %llu\n",
                   (unsigned long long)(gGapMaxNs / 1000),
                   (unsigned long long)gHist[0], (unsigned long long)gHist[1], (unsigned long long)gHist[2],
                   (unsigned long long)gHist[3], (unsigned long long)gHist[4], (unsigned long long)gHist[5],
                   (unsigned long long)gHist[6], (unsigned long long)gHist[7]);
-    n += snprintf(buf + n, REPORT_BYTES - n, "time from the bus to the callback: avg %llu us, max %llu us (%llu samples); <125us %llu, <250 %llu, <500 %llu, <1ms %llu, <2ms %llu, <4ms %llu, <8ms %llu, >=8ms %llu\n",
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "time from the bus to the callback: avg %llu us, max %llu us (%llu samples); <125us %llu, <250 %llu, <500 %llu, <1ms %llu, <2ms %llu, <4ms %llu, <8ms %llu, >=8ms %llu\n",
                   (unsigned long long)(dn ? gDelaySumUs / dn : 0), (unsigned long long)gDelayMaxUs, (unsigned long long)dn,
                   (unsigned long long)gDelayHist[0], (unsigned long long)gDelayHist[1], (unsigned long long)gDelayHist[2],
                   (unsigned long long)gDelayHist[3], (unsigned long long)gDelayHist[4], (unsigned long long)gDelayHist[5],
                   (unsigned long long)gDelayHist[6], (unsigned long long)gDelayHist[7]);
-    n += snprintf(buf + n, REPORT_BYTES - n, "last: receive time 0x%08x, cycle time 0x%08x, payload %u bytes\n",
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "last: receive time 0x%08x, cycle time 0x%08x, payload %u bytes\n",
                   gLastRxTime, gLastCycleTime, gLastSize);
     if (n >= REPORT_BYTES) n = REPORT_BYTES - 1;
     int err = SYSCTL_OUT(req, buf, (size_t)n + 1);
