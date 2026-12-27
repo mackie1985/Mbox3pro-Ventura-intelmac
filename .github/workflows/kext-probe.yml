@@ -28,6 +28,10 @@ jobs:
           for f in IOFireWireMultiIsochReceive.h IOFireWireController.h IOFireWireBus.h IOFWDCLPool.h IOFWDCL.h IOFWLocalIsochPort.h IOFWIsochChannel.h IOFWDCLProgram.h; do
             echo "===== $f"; grep -v '^[[:space:]]*$' "$K/$f"
           done > build-headers.txt
+          A="$(xcrun --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Headers/IOKit/audio"
+          for f in IOAudioEngine.h IOAudioStream.h IOAudioDevice.h IOAudioBlitterLibDispatch.h IOAudioTypes.h; do
+            echo "===== $f"; grep -v '^[[:space:]]*$' "$A/$f" | grep -v '^[[:space:]]*\*' | grep -v '^[[:space:]]*/\*'
+          done >> build-headers.txt
           cat build-headers.txt
       - uses: actions/upload-artifact@v4
         with:
