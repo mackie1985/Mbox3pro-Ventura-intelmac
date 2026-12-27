@@ -1,61 +1,139 @@
 /* SPDX-FileCopyrightText: 2026 Mackie
  * SPDX-License-Identifier: LGPL-3.0-or-later
  *
- * Mbox3FW: experimental kernel side of the Mbox 3 Pro driver (branch exp/kext).
+ * Mbox3FW: experimental kernel audio engine for the Mbox 3 Pro (branch exp/kext, stage 2). Intel Macs only.
  *
- * Stage 1: a measurement only. While the daemon streams as usual, the kext listens to the device's isochronous
- * stream (device -> host) next to the daemon with Apple's multi-isoch receive listener, and records how regularly
- * and how soon after the packet was on the bus the kernel sees each packet. It does not send anything, does not
- * touch the device's registers and does not change the audio path. Compare with the daemon's IO thread, which
- * wakes on the 1 ms send reports (longest pause about 1.8 ms in v0.4.1).
+ * Division of work:
+ *   - mbox3d (the daemon) keeps the device: ownership, clock, router, stream format, mixer, the control panel, and
+ *     the isochronous channel allocation (IRM). With "engine 1" in /var/db/mbox3d.conf it does no audio itself.
+ *   - this kext runs the two isochronous DMA programs and is a CoreAudio device through IOAudioFamily, the way
+ *     FireWire audio drivers were built on the Mac: CoreAudio's clip routine writes straight into the send packets.
  *
- * It has no IOKitPersonalities, so it never attaches to anything by itself and is never loaded at boot.
- * Control from a terminal (root):
- *   sysctl -w debug.mbox3fw.latency=4    interrupt latency asked of the listener, in bus cycles of 125 us (1-64)
- *   sysctl -w debug.mbox3fw.bitrate=100  expected stream bit rate, Mbit/s (sizes the listener's buffers)
- *   sysctl -w debug.mbox3fw.return_cycles=64  how long a packet may be kept, bus cycles (sizes the buffers too)
- *   sysctl -w debug.mbox3fw.listen=N     start listening on iso channel N (the daemon logs "device TX stream on iso channel N")
- *   sysctl -w debug.mbox3fw.listen=-1    stop
- *   sysctl -w debug.mbox3fw.reset=1      clear the statistics
- *   sysctl debug.mbox3fw.report          the statistics as text
+ * Output: the send ring has 640 slots (80 ms, one per bus cycle). At 44.1 kHz 441 of them carry 8 frames each
+ * (blocking mode), so the sample buffer is one lap = 3528 frames and frame f always sits in the same slot.
+ * clipOutputSamples converts float to AM824 directly into those slots. After a slot has gone out its header is
+ * rewritten for the next lap (data block counter, SYT) and its audio is set to silence.
+ * Input: received packets are decoded in the receive callbacks into the input sample buffer, placed by the bus
+ * cycle the first one arrived in and then by the data block counter.
+ * Time stamps: once per lap, when the first data slot (frame 0) goes out, from the bus cycle timer.
+ *
+ * Nothing attaches at boot: there are no IOKitPersonalities. The daemon starts and stops the engine through the
+ * sysctl debug.mbox3fw.engine (root only). Statistics: sysctl debug.mbox3fw.report.
+ *
+ * 44.1 kHz only in this version.
  */
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/firewire/IOFireWireBus.h>
-#include <IOKit/firewire/IOFireWireMultiIsochReceive.h>
+#include <IOKit/firewire/IOFWDCLPool.h>
+#include <IOKit/firewire/IOFWDCL.h>
+#include <IOKit/firewire/IOFWLocalIsochPort.h>
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-W#warnings"
 #include <IOKit/firewire/IOFireWireController.h>
 #pragma clang diagnostic pop
-#include <kern/clock.h>
+#include <IOKit/audio/IOAudioDevice.h>
+#include <IOKit/audio/IOAudioEngine.h>
+#include <IOKit/audio/IOAudioStream.h>
+#include <IOKit/audio/IOAudioTypes.h>
+#include <IOKit/audio/IOAudioBlitterLibDispatch.h>
+#include <libkern/OSByteOrder.h>
 #include <libkern/libkern.h>
+#include <kern/clock.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
+#define KEXT_STAGE "0.6.0d1 (stage 2: kernel audio engine, 44.1 kHz)"
+
+/* ------------------------------------------------------------- geometry */
+
+enum {
+    RATE = 44100,
+    CH = 8,
+    BPP = 8,                          /* frames per data packet up to 48 kHz */
+    BLOCK_BYTES = 36,                 /* 8 PCM quadlets + 1 MIDI quadlet */
+    TX_SLOTS = 640,                   /* 80 ms of bus cycles */
+    TX_STRIDE = 304,                  /* what the channel reserves per packet */
+    TX_DATA_BYTES = 8 + BPP * BLOCK_BYTES,   /* 296 */
+    TX_NODATA_BYTES = 8,
+    TX_CB_EVERY = 8,                  /* send completion report every 1 ms */
+    DATA_PER_LAP = RATE * 8 / (100 * BPP),   /* 441 */
+    NFRAMES = DATA_PER_LAP * BPP,     /* 3528: the sample buffer, one lap */
+    RX_PACKETS = 512,                 /* 64 ms */
+    RX_PAYLOAD = 512,
+    RX_STRIDE = 4 + RX_PAYLOAD,
+    RX_CB_EVERY = 4,                  /* receive callback every 0.5 ms */
+};
+#define FILL_PATTERN 0xdeadbeefu
+
+static bool slot_is_data(unsigned s)
+{
+    const uint64_t d = 8000ull * BPP;
+    return ((uint64_t)(s + 1) * RATE / d) > ((uint64_t)s * RATE / d);
+}
+static uint32_t data_before(unsigned s) { return (uint32_t)((uint64_t)s * RATE / (8000ull * BPP)); }
+
+/* -------------------------------------------------------------- settings */
+
+static int gOutOffset = 88;           /* frames CoreAudio keeps ahead of the send position (2 ms) */
+static int gInOffset = 96;            /* frames CoreAudio keeps behind the receive position */
+static int gOutLatency = 64;          /* reported: SYT presentation offset + converters (estimate) */
+static int gInLatency = 64;
 
 /* ------------------------------------------------------------------ state */
 
-static IOLock *gLock;                          /* serialises start/stop from sysctl and unload */
-static IOFireWireController *gCtl;             /* retained while listening */
-static IOFireWireMultiIsochReceiveListener *gListener;
-static int gChannel = -1;
-static int gLatencyCycles = 4;
-static int gBitrateMbit = 100;                 /* expected stream bit rate handed to the listener (sizes its buffers) */
-static int gReturnCycles = 64;                 /* how long we may keep a packet, bus cycles (also sizes its buffers) */
-static FWMultiIsochReceiveListenerParams gParams;
+struct EngineState {
+    IOFireWireController *ctl;
+    IOBufferMemoryDescriptor *txMD, *rxMD;
+    IOMemoryMap *txMap, *rxMap;
+    uint8_t *txBuf, *rxBuf;
+    IOFWDCLPool *txPool, *rxPool;
+    IOFWLocalIsochPort *txPort, *rxPort;
+    IOFWDCL *txDcl[TX_SLOTS];
+    IOFWDCL *rxDcl[RX_PACKETS];
+    volatile UInt32 txTs[TX_SLOTS];
+    volatile UInt32 rxTs[RX_PACKETS];
+    uint32_t txLap[TX_SLOTS];
+    uint16_t txLastCycle[TX_SLOTS];
+    uint16_t dslot[DATA_PER_LAP];     /* data packet k -> slot */
+    unsigned txNext, rxNext;
+    uint32_t node, txChan, rxChan, sytLatency;
 
-/* statistics: written in the packet callback (serialised by the FireWire work loop), read by sysctl */
-#define NHIST 8
-static const uint32_t kHistEdgeUs[NHIST - 1] = { 125, 250, 500, 1000, 2000, 4000, 8000 };
-static volatile uint64_t gPackets, gBytes, gEmpty, gStartNs, gLastNs;
-static volatile uint64_t gGapMaxNs, gHist[NHIST];
-static volatile uint64_t gDelaySumUs, gDelayN, gDelayMaxUs, gDelayHist[NHIST];
-static volatile uint32_t gLastRxTime, gLastCycleTime, gLastSize;
-static volatile uint32_t gResetReq;
-static volatile uint64_t gOutages, gOutageNs, gOutageMaxNs;   /* gaps of 8 ms or more between packets: the stream did not reach us */
-static volatile uint32_t gAfterOutage;                       /* the first packet after an outage: kept out of the delay figures */
+    /* timeline: absolute bus cycles (8000 per second, extended past the 128 s wrap of the cycle timer) */
+    uint64_t lastAbs;                 /* last extended cycle seen */
+    int haveAbs;
+    uint64_t lapStartAbs;             /* bus cycle in which slot 0 of lap lapIndex went out */
+    uint64_t lapIndex;
+    int haveLap;
+    uint64_t lastLapTimeNs;           /* uptime (ns) at which frame 0 (first data slot) of the latest lap went out */
+    int haveLapTime;
+
+    /* input */
+    int rxAnchored;
+    uint64_t inPos;                   /* engine frame index of the next received frame */
+    uint32_t rxLastDbc;
+    int rxHaveDbc;
+
+    /* statistics */
+    volatile uint64_t txSent, txLate, laps, rxPackets, rxData, rxFrames, rxDbcErr, rxReanchor;
+    volatile uint64_t clipCalls, clipLate, convCalls, stamps;
+    volatile int64_t clipAheadMin;
+    volatile uint64_t txCbGapMaxNs, rxCbGapMaxNs, txCbLast, rxCbLast;
+};
+
+static IOLock *gLock;                 /* sysctl start/stop and unload */
+static EngineState *gE;               /* non-NULL while the DMA runs */
+static IOSimpleLock *gTlLock;         /* protects the timeline fields read from other threads */
+class com_mbox3pro_Device;
+static com_mbox3pro_Device *gDevice;
+static volatile int gRunning;         /* the IOAudioEngine is started by CoreAudio */
+class com_mbox3pro_Engine;
+static com_mbox3pro_Engine *gEngine;
+static int32_t *gInBuf;               /* input sample buffer (NFRAMES x CH, left-aligned 24 bit) */
+static int32_t *gOutBuf;              /* output sample buffer: CoreAudio's view; the real data goes to the slots */
 
 static uint64_t now_ns(void)
 {
@@ -64,87 +142,379 @@ static uint64_t now_ns(void)
     return ns;
 }
 
-static unsigned hist_bin(uint64_t us)
+static inline void put32(uint8_t *p, uint32_t v) { OSWriteBigInt32(p, 0, v); }
+static inline uint32_t get32(const uint8_t *p) { return OSReadBigInt32(p, 0); }
+
+/* cycle timer -> cycles within 128 s; extended against the last value seen */
+static uint64_t extend_raw(uint64_t lastAbs, uint32_t ct)
 {
-    unsigned i = 0;
-    while (i < NHIST - 1 && us >= kHistEdgeUs[i]) i++;
-    return i;
+    uint64_t c = (uint64_t)((ct >> 25) & 0x7f) * 8000 + ((ct >> 12) & 0x1fff);
+    const uint64_t W = 128ull * 8000;
+    uint64_t base = lastAbs - (lastAbs % W);
+    uint64_t cand = base + c;
+    if (cand + W / 2 < lastAbs) cand += W;
+    else if (cand > lastAbs + W / 2) cand -= W;
+    return cand;
+}
+static uint64_t extend_cycle(EngineState *e, uint32_t ct)
+{
+    if (!e->haveAbs) {
+        e->haveAbs = 1;               /* start one window up: no underflow */
+        e->lastAbs = (uint64_t)((ct >> 25) & 0x7f) * 8000 + ((ct >> 12) & 0x1fff) + 128ull * 8000;
+        return e->lastAbs;
+    }
+    uint64_t cand = extend_raw(e->lastAbs, ct);
+    if (cand > e->lastAbs) e->lastAbs = cand;
+    return cand;
 }
 
-static void clear_stats(void)
+/* uptime (ns) of the start of bus cycle `abs`, from a fresh (cycle timer, uptime) pair */
+static uint64_t cycle_to_ns(EngineState *e, uint64_t abs)
 {
-    gPackets = gBytes = gEmpty = 0;
-    gStartNs = gLastNs = 0;
-    gGapMaxNs = 0;
-    gDelaySumUs = gDelayN = gDelayMaxUs = 0;
-    for (unsigned i = 0; i < NHIST; i++) { gHist[i] = 0; gDelayHist[i] = 0; }
-    gLastRxTime = gLastCycleTime = gLastSize = 0;
-    gOutages = gOutageNs = gOutageMaxNs = 0;
-    gAfterOutage = 0;
+    UInt32 ct = 0; UInt64 up = 0;
+    e->ctl->getCycleTimeAndUpTime(ct, up);
+    uint64_t upns;
+    absolutetime_to_nanoseconds(up, &upns);
+    uint64_t nowAbs = extend_raw(e->lastAbs, ct);
+    uint32_t off = ct & 0xfff;        /* 1/3072 of a cycle */
+    int64_t d = (int64_t)nowAbs - (int64_t)abs;
+    return upns - (uint64_t)(d * 125000) - (uint64_t)off * 125000 / 3072;
 }
 
-/* Cycle count within 8 s (3 bits of seconds, 13 bits of cycles = 64000 cycles of 125 us) from a 32-bit bus cycle time
- * (7 bits seconds, 13 bits cycles, 12 bits offset) or a 16-bit OHCI time stamp (3 bits seconds, 13 bits cycles). */
-static uint32_t cyc8_from_cycletime(uint32_t ct) { return ((ct >> 25) & 7) * 8000 + ((ct >> 12) & 0x1fff); }
-static uint32_t cyc8_from_stamp(uint32_t ts)
+/* engine frame index (not wrapped) of the first frame sent at or after bus cycle `abs` */
+static uint64_t frame_at_cycle(EngineState *e, uint64_t abs)
 {
-    if (ts > 0xffff) return cyc8_from_cycletime(ts);
-    return ((ts >> 13) & 7) * 8000 + (ts & 0x1fff);
+    int64_t u = (int64_t)abs - (int64_t)e->lapStartAbs;
+    int64_t lap = (int64_t)e->lapIndex;
+    while (u < 0) { u += TX_SLOTS; lap--; }
+    lap += u / TX_SLOTS;
+    u %= TX_SLOTS;
+    if (lap < 0) return 0;
+    return (uint64_t)lap * NFRAMES + (uint64_t)data_before((unsigned)u) * BPP;
 }
 
-/* ----------------------------------------------------------- packet callback */
-
-static IOReturn rx_packet(void *refcon, IOFireWireMultiIsochReceivePacket *pkt)
+/* engine frame index of "now" (the send position) */
+static uint64_t current_frame(EngineState *e)
 {
-    (void)refcon;
-    if (gResetReq) { gResetReq = 0; clear_stats(); }
-    uint64_t t = now_ns();
     UInt32 ct = 0;
-    UInt64 up = 0;
-    if (gCtl) gCtl->getCycleTimeAndUpTime(ct, up);
-    uint32_t rxt = pkt->packetReceiveTime();
-    uint32_t size = pkt->isochPayloadSize();
+    if (!e || e->ctl->getCycleTime(ct) != kIOReturnSuccess) return 0;
+    IOSimpleLockLock(gTlLock);
+    uint64_t f = 0;
+    if (e->haveLap) f = frame_at_cycle(e, extend_raw(e->lastAbs, ct));
+    IOSimpleLockUnlock(gTlLock);
+    return f;
+}
 
-    if (gLastNs) {
-        uint64_t gap = t - gLastNs;
-        if (gap > gGapMaxNs) gGapMaxNs = gap;
-        gHist[hist_bin(gap / 1000)]++;
-        if (gap >= 8000000ULL) {
-            gOutages++;
-            gOutageNs += gap;
-            if (gap > gOutageMaxNs) gOutageMaxNs = gap;
-            gAfterOutage = 1;
+/* ------------------------------------------------------------ send side */
+
+static void tx_header(EngineState *e, unsigned s, uint32_t lap, unsigned cycle)
+{
+    uint8_t *b = e->txBuf + (size_t)s * TX_STRIDE;
+    uint64_t n = data_before(s) + (uint64_t)DATA_PER_LAP * lap;
+    uint32_t dbc = (uint32_t)((n * BPP) & 0xff);
+    uint32_t q0 = ((e->node & 0x3f) << 24) | (9u << 16) | dbc;
+    uint32_t syt = 0xffff;
+    if (slot_is_data(s)) {
+        int64_t ideal = (int64_t)((uint64_t)data_before(s) * BPP * 24576000ull / RATE);
+        int64_t off = ideal - (int64_t)s * 3072;
+        int64_t tick = (int64_t)((cycle + e->sytLatency) % 16) * 3072 + off;
+        tick %= 49152;
+        if (tick < 0) tick += 49152;
+        syt = (uint32_t)((((tick / 3072) & 0xf) << 12) | (tick % 3072));
+    }
+    put32(b, q0);
+    put32(b + 4, 0x90010000u | syt);  /* FMT AM824, FDF as the library sends below 88.2 kHz */
+}
+
+static void tx_silence(EngineState *e, unsigned s)
+{
+    if (!slot_is_data(s)) return;
+    uint8_t *b = e->txBuf + (size_t)s * TX_STRIDE + 8;
+    for (unsigned blk = 0; blk < BPP; blk++) {
+        uint8_t *q = b + blk * BLOCK_BYTES;
+        for (unsigned ch = 0; ch < CH; ch++) put32(q + ch * 4, 0x40000000u);
+        put32(q + 32, 0x80000000u);
+    }
+}
+
+static void tx_callback(void *refcon)
+{
+    EngineState *e = (EngineState *)refcon;
+    uint64_t t = now_ns();
+    if (e->txCbLast && t - e->txCbLast > e->txCbGapMaxNs) e->txCbGapMaxNs = t - e->txCbLast;
+    e->txCbLast = t;
+    for (;;) {
+        unsigned s = e->txNext;
+        uint32_t v = e->txTs[s];
+        if (v == 0xffffffffu) break;
+        e->txTs[s] = 0xffffffffu;
+        unsigned cyc = (v >> 12) & 0x1fff;
+        if (e->txLastCycle[s] != 0xffff) {
+            unsigned d = (cyc + 8000 - e->txLastCycle[s]) % 8000;
+            if (d != TX_SLOTS) e->txLate++;
         }
+        e->txLastCycle[s] = (uint16_t)cyc;
+        IOSimpleLockLock(gTlLock);
+        uint64_t abs = extend_cycle(e, v);
+        if (s == 0) {
+            if (e->haveLap) e->lapIndex++;
+            e->lapStartAbs = abs;
+            e->haveLap = 1;
+            e->laps++;
+        }
+        IOSimpleLockUnlock(gTlLock);
+        if (s == e->dslot[0] && e->haveLap) {
+            uint64_t tns = cycle_to_ns(e, abs);
+            IOSimpleLockLock(gTlLock);
+            e->lastLapTimeNs = tns;
+            e->haveLapTime = 1;
+            IOSimpleLockUnlock(gTlLock);
+            if (gRunning && gEngine) {
+                AbsoluteTime at;
+                nanoseconds_to_absolutetime(tns, &at);
+                ((IOAudioEngine *)gEngine)->takeTimeStamp(true, &at);
+                e->stamps++;
+            }
+        }
+        e->txLap[s]++;
+        tx_header(e, s, e->txLap[s], (cyc + TX_SLOTS) % 8000);
+        tx_silence(e, s);             /* the next lap of this slot is silent unless CoreAudio writes it */
+        e->txNext = (s + 1) % TX_SLOTS;
+        e->txSent++;
+    }
+}
+
+/* ---------------------------------------------------------- receive side */
+
+static void rx_callback(void *refcon)
+{
+    EngineState *e = (EngineState *)refcon;
+    uint64_t t = now_ns();
+    if (e->rxCbLast && t - e->rxCbLast > e->rxCbGapMaxNs) e->rxCbGapMaxNs = t - e->rxCbLast;
+    e->rxCbLast = t;
+    for (;;) {
+        unsigned i = e->rxNext;
+        uint8_t *b = e->rxBuf + (size_t)i * RX_STRIDE;
+        uint8_t *nb = e->rxBuf + (size_t)((i + 1) % RX_PACKETS) * RX_STRIDE;
+        /* a slot is complete once the next one has a header too (the DMA fills them in order) */
+        if (*(volatile uint32_t *)b == FILL_PATTERN) break;
+        if (*(volatile uint32_t *)nb == FILL_PATTERN) break;
+        e->rxPackets++;
+        const uint8_t *cip = b + 4;
+        uint32_t q0 = get32(cip), q1 = get32(cip + 4);
+        unsigned dbs = (q0 >> 16) & 0xff, syt = q1 & 0xffff;
+        if (syt != 0xffff && dbs == 9) {
+            uint32_t dbc = q0 & 0xff;
+            e->rxData++;
+            if (!e->rxAnchored && e->haveLap) {
+                uint32_t ts = e->rxTs[i];
+                IOSimpleLockLock(gTlLock);
+                uint64_t abs = (ts != 0xffffffffu) ? extend_raw(e->lastAbs, ts) : e->lastAbs;
+                e->inPos = frame_at_cycle(e, abs);
+                IOSimpleLockUnlock(gTlLock);
+                e->rxAnchored = 1;
+                e->rxHaveDbc = 0;
+            }
+            if (e->rxAnchored) {
+                if (e->rxHaveDbc && dbc != ((e->rxLastDbc + BPP) & 0xff)) {
+                    e->rxDbcErr++;
+                    unsigned gap = (dbc - e->rxLastDbc - BPP) & 0xff;
+                    if (gap < 128) e->inPos += gap;     /* lost packets: keep the place in time */
+                    else { e->rxAnchored = 0; e->rxReanchor++; }
+                }
+                e->rxLastDbc = dbc;
+                e->rxHaveDbc = 1;
+                int32_t *in = gInBuf;
+                if (e->rxAnchored && in) {
+                    for (unsigned blk = 0; blk < BPP; blk++) {
+                        int32_t *dst = in + (size_t)((e->inPos + blk) % NFRAMES) * CH;
+                        const uint8_t *q = cip + 8 + (size_t)blk * BLOCK_BYTES;
+                        for (unsigned ch = 0; ch < CH; ch++) dst[ch] = (int32_t)((get32(q + ch * 4) & 0xffffffu) << 8);
+                    }
+                    e->inPos += BPP;
+                    e->rxFrames += BPP;
+                }
+            }
+        }
+        *(volatile uint32_t *)b = FILL_PATTERN;
+        e->rxTs[i] = 0xffffffffu;
+        e->rxNext = (i + 1) % RX_PACKETS;
+    }
+}
+
+/* ---------------------------------------------------------- audio engine */
+
+class com_mbox3pro_Engine : public IOAudioEngine {
+    OSDeclareDefaultStructors(com_mbox3pro_Engine)
+public:
+    bool initHardware(IOService *provider) APPLE_KEXT_OVERRIDE;
+    void free(void) APPLE_KEXT_OVERRIDE;
+    UInt32 getCurrentSampleFrame(void) APPLE_KEXT_OVERRIDE;
+    IOReturn performAudioEngineStart(void) APPLE_KEXT_OVERRIDE;
+    IOReturn performAudioEngineStop(void) APPLE_KEXT_OVERRIDE;
+    IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 firstSampleFrame, UInt32 numSampleFrames,
+                               const IOAudioStreamFormat *streamFormat, IOAudioStream *audioStream) APPLE_KEXT_OVERRIDE;
+    IOReturn convertInputSamples(const void *sampleBuf, void *destBuf, UInt32 firstSampleFrame, UInt32 numSampleFrames,
+                                 const IOAudioStreamFormat *streamFormat, IOAudioStream *audioStream) APPLE_KEXT_OVERRIDE;
+    IOReturn performFormatChange(IOAudioStream *audioStream, const IOAudioStreamFormat *newFormat,
+                                 const IOAudioSampleRate *newSampleRate) APPLE_KEXT_OVERRIDE;
+    bool driverDesiresHiResSampleIntervals(void) APPLE_KEXT_OVERRIDE { return false; }
+};
+OSDefineMetaClassAndStructors(com_mbox3pro_Engine, IOAudioEngine)
+
+bool com_mbox3pro_Engine::initHardware(IOService *provider)
+{
+    if (!IOAudioEngine::initHardware(provider)) return false;
+    IOAudioSampleRate sr = { RATE, 0 };
+    setSampleRate(&sr);
+    setNumSampleFramesPerBuffer(NFRAMES);
+    setDescription("Mbox 3 Pro (kernel)");
+    setOutputSampleOffset((UInt32)gOutOffset);
+    setInputSampleOffset((UInt32)gInOffset);
+    setOutputSampleLatency((UInt32)gOutLatency);
+    setInputSampleLatency((UInt32)gInLatency);
+    setClockIsStable(true);
+    setRunEraseHead(true);
+
+    IOAudioStreamFormat fmt = {
+        CH, kIOAudioStreamSampleFormatLinearPCM, kIOAudioStreamNumericRepresentationSignedInt,
+        24, 32, kIOAudioStreamAlignmentHighByte, kIOAudioStreamByteOrderLittleEndian, true, 0
+    };
+    const UInt32 bytes = NFRAMES * CH * sizeof(int32_t);
+    if (!gOutBuf) gOutBuf = (int32_t *)IOMallocAligned(bytes, PAGE_SIZE);
+    if (!gInBuf) gInBuf = (int32_t *)IOMallocAligned(bytes, PAGE_SIZE);
+    if (!gOutBuf || !gInBuf) return false;
+    bzero(gOutBuf, bytes);
+    bzero(gInBuf, bytes);
+
+    IOAudioStream *out = new IOAudioStream;
+    if (!out || !out->initWithAudioEngine(this, kIOAudioStreamDirectionOutput, 1, "Mbox 3 Pro out")) {
+        if (out) out->release();
+        return false;
+    }
+    out->setSampleBuffer(gOutBuf, bytes);
+    out->addAvailableFormat(&fmt, &sr, &sr);
+    out->setFormat(&fmt);
+    addAudioStream(out);
+    out->release();
+
+    IOAudioStream *in = new IOAudioStream;
+    if (!in || !in->initWithAudioEngine(this, kIOAudioStreamDirectionInput, 1, "Mbox 3 Pro in")) {
+        if (in) in->release();
+        return false;
+    }
+    in->setSampleBuffer(gInBuf, bytes);
+    in->addAvailableFormat(&fmt, &sr, &sr);
+    in->setFormat(&fmt);
+    addAudioStream(in);
+    in->release();
+    gEngine = this;
+    return true;
+}
+
+void com_mbox3pro_Engine::free(void)
+{
+    if (gEngine == this) gEngine = NULL;
+    IOAudioEngine::free();            /* the sample buffers are freed at unload (they outlive the engine) */
+}
+
+UInt32 com_mbox3pro_Engine::getCurrentSampleFrame(void)
+{
+    return (UInt32)(current_frame(gE) % NFRAMES);
+}
+
+IOReturn com_mbox3pro_Engine::performAudioEngineStart(void)
+{
+    EngineState *e = gE;
+    if (!e) return kIOReturnNotReady;
+    IOSimpleLockLock(gTlLock);
+    int have = e->haveLapTime;
+    uint64_t tns = e->lastLapTimeNs;
+    IOSimpleLockUnlock(gTlLock);
+    if (have) {
+        AbsoluteTime at;
+        nanoseconds_to_absolutetime(tns, &at);
+        takeTimeStamp(false, &at);    /* frame 0 of the lap now running went out at that time */
     } else {
-        gStartNs = t;
+        takeTimeStamp(false);
     }
-    gLastNs = t;
-    gPackets++;
-    gBytes += size;
-    if (size <= 8) gEmpty++;           /* CIP header only: a NO-DATA packet */
-
-    /* how many bus cycles ago the packet was received (mod 8 s) */
-    if (ct && !gAfterOutage) {
-        uint32_t a = cyc8_from_cycletime(ct), b = cyc8_from_stamp(rxt);
-        uint32_t d = (a + 64000 - b) % 64000;
-        if (d < 8000) {                /* ignore nonsense (wrong stamp format) */
-            uint64_t us = (uint64_t)d * 125;
-            gDelaySumUs += us;
-            gDelayN++;
-            if (us > gDelayMaxUs) gDelayMaxUs = us;
-            gDelayHist[hist_bin(us)]++;
-        }
-    }
-    gAfterOutage = 0;
-    gLastRxTime = rxt;
-    gLastCycleTime = ct;
-    gLastSize = size;
-
-    pkt->clientDone();                 /* we keep nothing; hand the packet back */
+    gRunning = 1;
+    IOLog(LOGP "engine started by CoreAudio\n");
     return kIOReturnSuccess;
 }
 
-/* --------------------------------------------------------- start and stop */
+IOReturn com_mbox3pro_Engine::performAudioEngineStop(void)
+{
+    gRunning = 0;
+    IOLog(LOGP "engine stopped by CoreAudio\n");
+    return kIOReturnSuccess;
+}
+
+IOReturn com_mbox3pro_Engine::performFormatChange(IOAudioStream *, const IOAudioStreamFormat *, const IOAudioSampleRate *newSampleRate)
+{
+    if (newSampleRate && newSampleRate->whole != RATE) return kIOReturnUnsupported;
+    return kIOReturnSuccess;
+}
+
+IOReturn com_mbox3pro_Engine::clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 first, UInt32 n,
+                                                const IOAudioStreamFormat *, IOAudioStream *)
+{
+    EngineState *e = gE;
+    if (first >= NFRAMES) return kIOReturnSuccess;
+    if (first + n > NFRAMES) n = NFRAMES - first;
+    int32_t *s = (int32_t *)sampleBuf + (size_t)first * CH;
+    IOAF_Float32ToNativeInt32((const Float32 *)mixBuf + (size_t)first * CH, (SInt32 *)s, n * CH);
+    if (!e) return kIOReturnSuccess;
+    e->clipCalls++;
+    {   /* how far ahead of the send position this lands */
+        int64_t now = (int64_t)(current_frame(e) % NFRAMES);
+        int64_t ahead = ((int64_t)first - now + NFRAMES) % NFRAMES;
+        if (ahead > NFRAMES / 2) { ahead -= NFRAMES; e->clipLate++; }
+        if (ahead < e->clipAheadMin) e->clipAheadMin = ahead;
+    }
+    for (UInt32 i = 0; i < n; i++) {
+        uint32_t f = first + i;
+        unsigned slot = e->dslot[f / BPP];
+        uint8_t *q = e->txBuf + (size_t)slot * TX_STRIDE + 8 + (size_t)(f % BPP) * BLOCK_BYTES;
+        const int32_t *fr = s + (size_t)i * CH;
+        for (unsigned ch = 0; ch < CH; ch++) put32(q + ch * 4, 0x40000000u | (((uint32_t)fr[ch] >> 8) & 0xffffffu));
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn com_mbox3pro_Engine::convertInputSamples(const void *sampleBuf, void *destBuf, UInt32 first, UInt32 n,
+                                                  const IOAudioStreamFormat *, IOAudioStream *)
+{
+    if (first >= NFRAMES) return kIOReturnSuccess;
+    if (first + n > NFRAMES) n = NFRAMES - first;
+    IOAF_NativeInt32ToFloat32((const SInt32 *)sampleBuf + (size_t)first * CH, (Float32 *)destBuf, n * CH);
+    EngineState *e = gE;
+    if (e) e->convCalls++;
+    return kIOReturnSuccess;
+}
+
+class com_mbox3pro_Device : public IOAudioDevice {
+    OSDeclareDefaultStructors(com_mbox3pro_Device)
+public:
+    bool initHardware(IOService *provider) APPLE_KEXT_OVERRIDE;
+};
+OSDefineMetaClassAndStructors(com_mbox3pro_Device, IOAudioDevice)
+
+bool com_mbox3pro_Device::initHardware(IOService *provider)
+{
+    if (!IOAudioDevice::initHardware(provider)) return false;
+    setDeviceName("Mbox 3 Pro (kernel)");
+    setDeviceShortName("Mbox3K");
+    setManufacturerName("Mbox3pro-Ventura-intelmac");
+    setDeviceTransportType(kIOAudioDeviceTransportTypeFireWire);
+    com_mbox3pro_Engine *eng = new com_mbox3pro_Engine;
+    if (!eng || !eng->init(NULL)) { if (eng) eng->release(); return false; }
+    IOReturn r = activateAudioEngine(eng);
+    eng->release();
+    return r == kIOReturnSuccess;
+}
+
+/* ------------------------------------------------------ DMA start / stop */
 
 static IOFireWireController *find_controller(void)
 {
@@ -155,124 +525,231 @@ static IOFireWireController *find_controller(void)
     if (!svc) return NULL;
     IOFireWireController *c = OSDynamicCast(IOFireWireController, svc);
     if (!c) { svc->release(); return NULL; }
-    return c;                           /* retained by waitForMatchingService */
+    return c;
 }
 
-static void stop_listening_locked(void)
+static void dma_free(EngineState *e)
 {
-    if (gListener) {
-        gListener->Deactivate();
-        gListener->release();
-        gListener = NULL;
-        IOLog(LOGP "stopped listening on channel %d (%llu packets)\n", gChannel, (unsigned long long)gPackets);
-    }
-    if (gCtl) { gCtl->release(); gCtl = NULL; }
-    gChannel = -1;
+    if (e->txPort) { e->txPort->stop(); e->txPort->releasePort(); e->txPort->release(); }
+    if (e->rxPort) { e->rxPort->stop(); e->rxPort->releasePort(); e->rxPort->release(); }
+    if (e->txPool) e->txPool->release();
+    if (e->rxPool) e->rxPool->release();
+    if (e->txMap) e->txMap->release();
+    if (e->rxMap) e->rxMap->release();
+    if (e->txMD) { e->txMD->complete(); e->txMD->release(); }
+    if (e->rxMD) { e->rxMD->complete(); e->rxMD->release(); }
+    if (e->ctl) e->ctl->release();
+    IOFree(e, sizeof *e);
 }
 
-static int start_listening_locked(int chan)
+static IOBufferMemoryDescriptor *dma_buffer(size_t bytes)
 {
-    stop_listening_locked();
-    IOFireWireController *ctl = find_controller();
-    if (!ctl) { IOLog(LOGP "no FireWire controller\n"); return ENODEV; }
-    clear_stats();
-    gParams.maxLatencyInFireWireCycles = (UInt32)gLatencyCycles;
-    /* The stream is about 8000 packets/s x 304 bytes = 19.5 Mbit/s at 44.1 kHz. 0.5.0d1 asked for 20 Mbit/s and a
-     * return latency of 4 cycles and lost the stream for about 2.8 s at a time (buffers too small, presumably). */
-    gParams.expectedStreamBitRate = (UInt32)gBitrateMbit * 1000 * 1000;
-    gParams.clientPacketReturnLatencyInFireWireCycles = (UInt32)gReturnCycles;
-    IOFireWireMultiIsochReceiveListener *l = ctl->createMultiIsochReceiveListener((UInt32)chan, rx_packet, NULL, &gParams);
-    if (!l) {
-        IOLog(LOGP "createMultiIsochReceiveListener(%d) failed\n", chan);
-        ctl->release();
-        return EIO;
+    /* the controller's DMA reaches the low 4 GB only */
+    IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, bytes, 0x00000000FFFFF000ULL);
+    if (md && md->prepare() != kIOReturnSuccess) { md->release(); md = NULL; }
+    return md;
+}
+
+static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t syt)
+{
+    EngineState *e = (EngineState *)IOMalloc(sizeof(EngineState));
+    if (!e) return ENOMEM;
+    bzero(e, sizeof *e);
+    e->node = node; e->txChan = txChan; e->rxChan = rxChan; e->sytLatency = syt;
+    e->clipAheadMin = INT64_MAX;
+    for (unsigned s = 0, k = 0; s < TX_SLOTS; s++) if (slot_is_data(s)) e->dslot[k++] = (uint16_t)s;
+    for (unsigned s = 0; s < TX_SLOTS; s++) { e->txTs[s] = 0xffffffffu; e->txLastCycle[s] = 0xffff; }
+    for (unsigned i = 0; i < RX_PACKETS; i++) e->rxTs[i] = 0xffffffffu;
+
+    e->ctl = find_controller();
+    if (!e->ctl) { IOLog(LOGP "no FireWire controller\n"); dma_free(e); return ENODEV; }
+
+    /* buffers */
+    e->txMD = dma_buffer((size_t)TX_SLOTS * TX_STRIDE);
+    e->rxMD = dma_buffer((size_t)RX_PACKETS * RX_STRIDE);
+    if (!e->txMD || !e->rxMD) { dma_free(e); return ENOMEM; }
+    e->txBuf = (uint8_t *)e->txMD->getBytesNoCopy();
+    e->rxBuf = (uint8_t *)e->rxMD->getBytesNoCopy();
+    bzero(e->txBuf, (size_t)TX_SLOTS * TX_STRIDE);
+    for (size_t i = 0; i < (size_t)RX_PACKETS * RX_STRIDE; i += 4) *(uint32_t *)(e->rxBuf + i) = FILL_PATTERN;
+    e->txMap = e->txMD->map();
+    e->rxMap = e->rxMD->map();
+    if (!e->txMap || !e->rxMap) { dma_free(e); return ENOMEM; }
+
+    /* send program: one packet per slot, a ring; report every 8 slots with time stamps */
+    UInt32 ct = 0;
+    e->ctl->getCycleTime(ct);
+    unsigned base = (((ct >> 12) & 0x1fff) + 1600) % 8000;
+    for (unsigned s = 0; s < TX_SLOTS; s++) { tx_header(e, s, 0, (base + s) % 8000); tx_silence(e, s); }
+    e->txPool = e->ctl->createDCLPool(TX_SLOTS);
+    if (!e->txPool) { IOLog(LOGP "tx: DCL pool\n"); dma_free(e); return EIO; }
+    e->txPool->setCurrentTagAndSync(1, 0);
+    for (unsigned s = 0; s < TX_SLOTS; s++) {
+        IOVirtualRange r = { (IOVirtualAddress)(e->txBuf + (size_t)s * TX_STRIDE), (IOByteCount)(slot_is_data(s) ? TX_DATA_BYTES : TX_NODATA_BYTES) };
+        IOFWSendDCL *d = e->txPool->appendSendDCL(NULL, 1, &r);
+        if (!d) { IOLog(LOGP "tx: send DCL %u\n", s); dma_free(e); return EIO; }
+        d->setTimeStampPtr((UInt32 *)&e->txTs[s]);
+        d->setFlags(IOFWDCL::kDynamic | IOFWDCL::kUpdateBeforeCallback);
+        e->txDcl[s] = d;
     }
-    gCtl = ctl;                          /* set before Activate: the callback reads it */
-    IOReturn r = l->Activate();
-    if (r != kIOReturnSuccess) {
-        IOLog(LOGP "Activate on channel %d failed: 0x%08x\n", chan, r);
-        l->release();
-        gCtl = NULL;
-        ctl->release();
-        return EIO;
+    e->txDcl[TX_SLOTS - 1]->setBranch(e->txDcl[0]);
+    for (unsigned s = TX_CB_EVERY - 1; s < TX_SLOTS; s += TX_CB_EVERY) {
+        e->txDcl[s]->setCallback(tx_callback);
+        e->txDcl[s]->setRefcon(e);
+        for (unsigned j = s + 1 - TX_CB_EVERY; j <= s; j++) e->txDcl[s]->appendUpdateList(e->txDcl[j]);
     }
-    gListener = l;
-    gChannel = chan;
-    IOLog(LOGP "listening on channel %d, latency %d cycles, %d Mbit/s, return %d cycles\n", chan, gLatencyCycles, gBitrateMbit, gReturnCycles);
+
+    /* receive program: 512 packets, 4 header bytes (the iso header) + payload, report every 4 */
+    e->rxPool = e->ctl->createDCLPool(RX_PACKETS);
+    if (!e->rxPool) { IOLog(LOGP "rx: DCL pool\n"); dma_free(e); return EIO; }
+    for (unsigned i = 0; i < RX_PACKETS; i++) {
+        IOVirtualRange r = { (IOVirtualAddress)(e->rxBuf + (size_t)i * RX_STRIDE), (IOByteCount)RX_STRIDE };
+        IOFWReceiveDCL *d = e->rxPool->appendReceiveDCL(NULL, 4, 1, &r);
+        if (!d) { IOLog(LOGP "rx: receive DCL %u\n", i); dma_free(e); return EIO; }
+        d->setTimeStampPtr((UInt32 *)&e->rxTs[i]);
+        d->setFlags(IOFWDCL::kDynamic | IOFWDCL::kUpdateBeforeCallback);
+        e->rxDcl[i] = d;
+    }
+    e->rxDcl[RX_PACKETS - 1]->setBranch(e->rxDcl[0]);
+    for (unsigned i = RX_CB_EVERY - 1; i < RX_PACKETS; i += RX_CB_EVERY) {
+        e->rxDcl[i]->setCallback(rx_callback);
+        e->rxDcl[i]->setRefcon(e);
+        for (unsigned j = i + 1 - RX_CB_EVERY; j <= i; j++) e->rxDcl[i]->appendUpdateList(e->rxDcl[j]);
+    }
+
+    /* ports */
+    IOFireWireBus::DCLTaskInfoAux txAux, rxAux;
+    bzero(&txAux, sizeof txAux); bzero(&rxAux, sizeof rxAux);
+    txAux.version = 0; txAux.u.v0.bufferMemoryMap = e->txMap;
+    rxAux.version = 0; rxAux.u.v0.bufferMemoryMap = e->rxMap;
+    IOFireWireBus::DCLTaskInfo txInfo, rxInfo;
+    bzero(&txInfo, sizeof txInfo); bzero(&rxInfo, sizeof rxInfo);
+    txInfo.auxInfo = &txAux; rxInfo.auxInfo = &rxAux;
+
+    e->rxPort = e->ctl->createLocalIsochPort(false, e->rxPool->getProgram(), &rxInfo, 0, 0, 0);
+    e->txPort = e->ctl->createLocalIsochPort(true, e->txPool->getProgram(), &txInfo, 0, 0, 0);
+    if (!e->rxPort || !e->txPort) { IOLog(LOGP "createLocalIsochPort failed\n"); dma_free(e); return EIO; }
+    IOReturn r;
+    if ((r = e->rxPort->allocatePort(kFWSpeed400MBit, rxChan)) != kIOReturnSuccess) {
+        IOLog(LOGP "rx allocatePort(%u): 0x%08x\n", rxChan, r); dma_free(e); return EIO;
+    }
+    if ((r = e->txPort->allocatePort(kFWSpeed400MBit, txChan)) != kIOReturnSuccess) {
+        IOLog(LOGP "tx allocatePort(%u): 0x%08x\n", txChan, r); dma_free(e); return EIO;
+    }
+    for (unsigned s = 0; s < TX_SLOTS; s++) e->txTs[s] = 0xffffffffu;
+    for (unsigned i = 0; i < RX_PACKETS; i++) e->rxTs[i] = 0xffffffffu;
+    if ((r = e->rxPort->start()) != kIOReturnSuccess) { IOLog(LOGP "rx start: 0x%08x\n", r); dma_free(e); return EIO; }
+    if ((r = e->txPort->start()) != kIOReturnSuccess) { IOLog(LOGP "tx start: 0x%08x\n", r); dma_free(e); return EIO; }
+    gE = e;
+    IOLog(LOGP "DMA running: send on channel %u, receive on channel %u, node 0x%04x, SYT +%u cycles\n", txChan, rxChan, node, syt);
     return 0;
+}
+
+static void dma_stop(void)
+{
+    EngineState *e = gE;
+    if (!e) return;
+    gE = NULL;
+    IOLog(LOGP "DMA stopping: %llu slots sent (%llu late), %llu packets received (%llu with audio, %llu counter gaps)\n",
+          (unsigned long long)e->txSent, (unsigned long long)e->txLate, (unsigned long long)e->rxPackets,
+          (unsigned long long)e->rxData, (unsigned long long)e->rxDbcErr);
+    dma_free(e);
+}
+
+static int device_create(void)
+{
+    if (gDevice) return 0;
+    IOService *res = IOService::getResourceService();
+    com_mbox3pro_Device *d = new com_mbox3pro_Device;
+    if (!d || !d->init(NULL)) { if (d) d->release(); return ENOMEM; }
+    if (!d->attach(res)) { d->release(); return EIO; }
+    if (!d->start(res)) { d->detach(res); d->release(); IOLog(LOGP "audio device did not start\n"); return EIO; }
+    d->registerService();
+    gDevice = d;
+    IOLog(LOGP "audio device \"Mbox 3 Pro (kernel)\" published\n");
+    return 0;
+}
+
+static void device_destroy(void)
+{
+    com_mbox3pro_Device *d = gDevice;
+    if (!d) return;
+    gDevice = NULL;
+    gRunning = 0;
+    d->terminate(kIOServiceSynchronous);
+    d->release();
+    IOLog(LOGP "audio device removed\n");
 }
 
 /* ------------------------------------------------------------------ sysctl */
 
-SYSCTL_DECL(_debug);
-SYSCTL_NODE(_debug, OID_AUTO, mbox3fw, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Mbox3FW kernel test");
+struct m3k_engine_req {               /* written by mbox3d; keep in step with lib/mbox3.c */
+    uint32_t version;                 /* 1 */
+    uint32_t cmd;                     /* 1 = start, 0 = stop */
+    uint32_t tx_chan, rx_chan, node, rate, syt_latency, reserved;
+};
 
-static int sysctl_listen SYSCTL_HANDLER_ARGS
+SYSCTL_DECL(_debug);
+SYSCTL_NODE(_debug, OID_AUTO, mbox3fw, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Mbox3FW kernel engine");
+
+static int sysctl_engine SYSCTL_HANDLER_ARGS
 {
-    (void)arg1; (void)arg2;
-    int v = gChannel;
-    int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (err || !req->newptr) return err;
-    if (v < -1 || v > 63) return EINVAL;
+    (void)arg1; (void)arg2; (void)oidp;
+    int state = gE ? 1 : 0;
+    if (!req->newptr) return SYSCTL_OUT(req, &state, sizeof state);
+    struct m3k_engine_req q;
+    if (req->newlen != sizeof q) return EINVAL;
+    int err = SYSCTL_IN(req, &q, sizeof q);
+    if (err) return err;
+    if (q.version != 1) return EINVAL;
     IOLockLock(gLock);
-    if (v < 0) { stop_listening_locked(); err = 0; }
-    else err = start_listening_locked(v);
+    if (q.cmd == 1) {
+        if (q.rate != RATE || q.tx_chan > 63 || q.rx_chan > 63 || q.syt_latency < 2 || q.syt_latency > 10) err = EINVAL;
+        else {
+            device_destroy();
+            dma_stop();
+            err = dma_start(q.node, q.tx_chan, q.rx_chan, q.syt_latency);
+            if (!err) err = device_create();
+            if (err) { device_destroy(); dma_stop(); }
+        }
+    } else {
+        device_destroy();
+        dma_stop();
+        err = 0;
+    }
     IOLockUnlock(gLock);
     return err;
 }
-SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, listen, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-            sysctl_listen, "I", "iso channel to listen on, -1 = off");
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, engine, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+            sysctl_engine, "S,m3k_engine_req", "start/stop the engine (mbox3d)");
 
-static int sysctl_latency SYSCTL_HANDLER_ARGS
+static int sysctl_rx_frames SYSCTL_HANDLER_ARGS
 {
-    (void)arg1; (void)arg2;
-    int v = gLatencyCycles;
+    (void)arg1; (void)arg2; (void)oidp;
+    EngineState *e = gE;
+    uint64_t v = e ? e->rxFrames : 0;
+    return SYSCTL_OUT(req, &v, sizeof v);
+}
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, rx_frames, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+            sysctl_rx_frames, "Q", "frames received from the device since the engine started");
+
+static int int_setting(struct sysctl_oid *oidp, struct sysctl_req *req, int *var, int lo, int hi)
+{
+    int v = *var;
     int err = sysctl_handle_int(oidp, &v, 0, req);
     if (err || !req->newptr) return err;
-    if (v < 1 || v > 64) return EINVAL;
-    gLatencyCycles = v;                /* used by the next listen */
+    if (v < lo || v > hi) return EINVAL;
+    *var = v;                         /* applies when the audio device is next created */
     return 0;
 }
-SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-            sysctl_latency, "I", "listener interrupt latency in bus cycles (applies at the next listen)");
-
-static int sysctl_bitrate SYSCTL_HANDLER_ARGS
-{
-    (void)arg1; (void)arg2;
-    int v = gBitrateMbit;
-    int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (err || !req->newptr) return err;
-    if (v < 1 || v > 400) return EINVAL;
-    gBitrateMbit = v;
-    return 0;
-}
-SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, bitrate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-            sysctl_bitrate, "I", "expected stream bit rate in Mbit/s (applies at the next listen)");
-
-static int sysctl_return SYSCTL_HANDLER_ARGS
-{
-    (void)arg1; (void)arg2;
-    int v = gReturnCycles;
-    int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (err || !req->newptr) return err;
-    if (v < 1 || v > 8000) return EINVAL;
-    gReturnCycles = v;
-    return 0;
-}
-SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, return_cycles, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-            sysctl_return, "I", "packet return latency in bus cycles (applies at the next listen)");
-
-static int sysctl_reset SYSCTL_HANDLER_ARGS
-{
-    (void)arg1; (void)arg2;
-    int v = 0;
-    int err = sysctl_handle_int(oidp, &v, 0, req);
-    if (err || !req->newptr) return err;
-    if (v) { if (gListener) gResetReq = 1; else clear_stats(); }
-    return 0;
-}
-SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, reset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-            sysctl_reset, "I", "write 1 to clear the statistics");
+static int sysctl_out_offset SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gOutOffset, 8, 1024); }
+static int sysctl_in_offset SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gInOffset, 8, 1024); }
+static int sysctl_out_latency SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gOutLatency, 0, 2048); }
+static int sysctl_in_latency SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gInLatency, 0, 2048); }
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, out_offset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_out_offset, "I", "output sample offset, frames");
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, in_offset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_in_offset, "I", "input sample offset, frames");
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, out_latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_out_latency, "I", "reported output latency, frames");
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, in_latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_in_latency, "I", "reported input latency, frames");
 
 #define REPORT_BYTES 2048
 static int sysctl_report SYSCTL_HANDLER_ARGS
@@ -281,38 +758,56 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
     char *buf = (char *)IOMalloc(REPORT_BYTES);
     if (!buf) return ENOMEM;
     int n = 0;
-    uint64_t pk = gPackets, dn = gDelayN;
-    uint64_t secs = (gLastNs > gStartNs) ? (gLastNs - gStartNs) / 1000000000ULL : 0;
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "channel %d, latency %d cycles, %d Mbit/s, return %d cycles: %llu packets in %llu s (%llu no-data, %llu expected), %llu bytes\n",
-                  gChannel, gLatencyCycles, gBitrateMbit, gReturnCycles, (unsigned long long)pk, (unsigned long long)secs,
-                  (unsigned long long)gEmpty, (unsigned long long)((gLastNs > gStartNs) ? (gLastNs - gStartNs) / 125000ULL + 1 : 0),
-                  (unsigned long long)gBytes);
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "outages (no packet for 8 ms or more): %llu, %llu ms in all, longest %llu ms\n",
-                  (unsigned long long)gOutages, (unsigned long long)(gOutageNs / 1000000ULL), (unsigned long long)(gOutageMaxNs / 1000000ULL));
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "gap between packet callbacks: max %llu us; <125us %llu, <250 %llu, <500 %llu, <1ms %llu, <2ms %llu, <4ms %llu, <8ms %llu, >=8ms %llu\n",
-                  (unsigned long long)(gGapMaxNs / 1000),
-                  (unsigned long long)gHist[0], (unsigned long long)gHist[1], (unsigned long long)gHist[2],
-                  (unsigned long long)gHist[3], (unsigned long long)gHist[4], (unsigned long long)gHist[5],
-                  (unsigned long long)gHist[6], (unsigned long long)gHist[7]);
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "time from the bus to the callback: avg %llu us, max %llu us (%llu samples); <125us %llu, <250 %llu, <500 %llu, <1ms %llu, <2ms %llu, <4ms %llu, <8ms %llu, >=8ms %llu\n",
-                  (unsigned long long)(dn ? gDelaySumUs / dn : 0), (unsigned long long)gDelayMaxUs, (unsigned long long)dn,
-                  (unsigned long long)gDelayHist[0], (unsigned long long)gDelayHist[1], (unsigned long long)gDelayHist[2],
-                  (unsigned long long)gDelayHist[3], (unsigned long long)gDelayHist[4], (unsigned long long)gDelayHist[5],
-                  (unsigned long long)gDelayHist[6], (unsigned long long)gDelayHist[7]);
-    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "last: receive time 0x%08x, cycle time 0x%08x, payload %u bytes\n",
-                  gLastRxTime, gLastCycleTime, gLastSize);
+    IOLockLock(gLock);
+    EngineState *e = gE;
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "Mbox3FW %s\n", KEXT_STAGE);
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "settings: out offset %d, in offset %d, reported latency out %d / in %d frames\n",
+                  gOutOffset, gInOffset, gOutLatency, gInLatency);
+    if (!e) {
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "engine: stopped (the daemon starts it with \"engine 1\" in /var/db/mbox3d.conf)\n");
+    } else {
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "engine: DMA running, send ch %u, receive ch %u; CoreAudio %s; audio device %s\n",
+                      e->txChan, e->rxChan, gRunning ? "running" : "idle", gDevice ? "published" : "missing");
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "send: %llu slots, %llu laps, %llu late; callback gap max %llu us\n",
+                      (unsigned long long)e->txSent, (unsigned long long)e->laps, (unsigned long long)e->txLate,
+                      (unsigned long long)(e->txCbGapMaxNs / 1000));
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "receive: %llu packets, %llu with audio, %llu frames, %llu counter gaps, %llu re-anchors; callback gap max %llu us\n",
+                      (unsigned long long)e->rxPackets, (unsigned long long)e->rxData, (unsigned long long)e->rxFrames,
+                      (unsigned long long)e->rxDbcErr, (unsigned long long)e->rxReanchor, (unsigned long long)(e->rxCbGapMaxNs / 1000));
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "CoreAudio: %llu time stamps, %llu clip calls (%llu behind the send position), closest %lld frames ahead; %llu input reads\n",
+                      (unsigned long long)e->stamps, (unsigned long long)e->clipCalls, (unsigned long long)e->clipLate,
+                      (long long)(e->clipAheadMin == INT64_MAX ? 0 : e->clipAheadMin), (unsigned long long)e->convCalls);
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input position minus send position: %lld frames\n",
+                      (long long)((int64_t)e->inPos - (int64_t)current_frame(e)));
+    }
+    IOLockUnlock(gLock);
     if (n >= REPORT_BYTES) n = REPORT_BYTES - 1;
     int err = SYSCTL_OUT(req, buf, (size_t)n + 1);
     IOFree(buf, REPORT_BYTES);
     return err;
 }
-SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, report, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
-            sysctl_report, "A", "statistics");
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, report, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, sysctl_report, "A", "statistics");
+
+static int sysctl_reset SYSCTL_HANDLER_ARGS
+{
+    (void)arg1; (void)arg2;
+    int v = 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    EngineState *e = gE;
+    if (v && e) {
+        e->txLate = 0; e->rxDbcErr = 0; e->clipLate = 0; e->clipAheadMin = INT64_MAX;
+        e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0;
+    }
+    return 0;
+}
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, reset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_reset, "I", "write 1 to clear the minimums and error counts");
 
 static struct sysctl_oid *const kOids[] = {
-    &sysctl__debug_mbox3fw_listen, &sysctl__debug_mbox3fw_latency,
-    &sysctl__debug_mbox3fw_bitrate, &sysctl__debug_mbox3fw_return_cycles,
-    &sysctl__debug_mbox3fw_reset, &sysctl__debug_mbox3fw_report,
+    &sysctl__debug_mbox3fw_engine, &sysctl__debug_mbox3fw_rx_frames,
+    &sysctl__debug_mbox3fw_out_offset, &sysctl__debug_mbox3fw_in_offset,
+    &sysctl__debug_mbox3fw_out_latency, &sysctl__debug_mbox3fw_in_latency,
+    &sysctl__debug_mbox3fw_report, &sysctl__debug_mbox3fw_reset,
 };
 
 /* ------------------------------------------------------------- kmod entry */
@@ -320,20 +815,30 @@ static struct sysctl_oid *const kOids[] = {
 extern "C" kern_return_t Mbox3FW_start(kmod_info_t *, void *)
 {
     gLock = IOLockAlloc();
-    if (!gLock) return KERN_FAILURE;
+    gTlLock = IOSimpleLockAlloc();
+    if (!gLock || !gTlLock) return KERN_FAILURE;
     sysctl_register_oid(&sysctl__debug_mbox3fw);
     for (unsigned i = 0; i < sizeof kOids / sizeof kOids[0]; i++) sysctl_register_oid(kOids[i]);
-    IOLog(LOGP "loaded (stage 1: receive timing test 0.5.0d2, idle until debug.mbox3fw.listen is set)\n");
+    IOLog(LOGP "loaded, %s; idle until mbox3d starts the engine\n", KEXT_STAGE);
     return KERN_SUCCESS;
 }
 
 extern "C" kern_return_t Mbox3FW_stop(kmod_info_t *, void *)
 {
     IOLockLock(gLock);
-    stop_listening_locked();
+    if (gDevice) {                    /* the daemon still runs the engine: refuse, CoreAudio may be using it */
+        IOLockUnlock(gLock);
+        IOLog(LOGP "not unloading: the engine is running (stop the daemon first)\n");
+        return KERN_FAILURE;
+    }
+    dma_stop();
     IOLockUnlock(gLock);
     for (unsigned i = sizeof kOids / sizeof kOids[0]; i-- > 0;) sysctl_unregister_oid(kOids[i]);
     sysctl_unregister_oid(&sysctl__debug_mbox3fw);
+    const UInt32 bytes = NFRAMES * CH * sizeof(int32_t);
+    if (gOutBuf) { IOFreeAligned(gOutBuf, bytes); gOutBuf = NULL; }
+    if (gInBuf) { IOFreeAligned(gInBuf, bytes); gInBuf = NULL; }
+    IOSimpleLockFree(gTlLock);
     IOLockFree(gLock);
     gLock = NULL;
     IOLog(LOGP "unloaded\n");

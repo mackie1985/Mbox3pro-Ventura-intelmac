@@ -17,6 +17,7 @@
 		<key>com.apple.kpi.mach</key><string>12.0</string>
 		<key>com.apple.kpi.bsd</key><string>12.0</string>
 		<key>com.apple.iokit.IOFireWireFamily</key><string>4.0</string>
+		<key>com.apple.iokit.IOAudioFamily</key><string>1.1</string>
 	</dict>
 </dict>
 </plist>
