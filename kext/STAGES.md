@@ -48,3 +48,13 @@ stays silent (nothing sets up routing).
 3. Pick "Mbox 3 Pro (kernel)" in Audio MIDI Setup (44.1 kHz). The old "Mbox 3 Pro" device stays silent in this mode.
 4. `sudo sh engine-test.sh report` shows the kext's counters; `sudo sh engine-test.sh off` goes back
    (also the first thing to do after a panic: the kext is not loaded at boot, but the daemon would wait for it).
+
+### Stage 2 results so far (44.1 kHz, Intel MacBook Air 2017, Ventura 13.7.8)
+
+- 0.6.0d3: clean playback; RTL Utility round trip **522 samples** at buffer 128 (four runs, all 522), against 1050 to 1070
+  for v0.4.1. Offsets were out 88 / in 96, latencies 64 / 64 (reported 568). Closest output write 176 frames ahead of the
+  send position; send 0 late.
+- 0.6.0d4: offsets out 48 / in 64, latencies 41 / 41 (the measured device part, 82, split evenly), so the reported round
+  trip (2 x buffer + 194) should match the measurement (expected about 450 at buffer 128). The report now also shows how
+  close input reads come to the received frames. `sudo sh engine-test.sh tune OUT IN [OUTLAT INLAT]` changes the values
+  without a new build.

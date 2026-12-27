@@ -46,7 +46,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.6.0d3 (stage 2: kernel audio engine, 44.1 kHz)"
+#define KEXT_STAGE "0.6.0d4 (stage 2: kernel audio engine, 44.1 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -78,10 +78,12 @@ static uint32_t data_before(unsigned s) { return (uint32_t)((uint64_t)s * RATE /
 
 /* -------------------------------------------------------------- settings */
 
-static int gOutOffset = 88;           /* frames CoreAudio keeps ahead of the send position (2 ms) */
-static int gInOffset = 96;            /* frames CoreAudio keeps behind the receive position */
-static int gOutLatency = 64;          /* reported: SYT presentation offset + converters (estimate) */
-static int gInLatency = 64;
+/* 0.6.0d3 measured 522 frames round trip at buffer 128 with offsets 88/96: 2 x 128 + 88 + 96 + 82, so the
+   device's own part (SYT presentation, converters, cable) is about 82 frames; it is reported as the two latencies. */
+static int gOutOffset = 48;           /* frames CoreAudio keeps ahead of the send position */
+static int gInOffset = 64;            /* frames CoreAudio keeps behind the receive position */
+static int gOutLatency = 41;          /* reported: SYT presentation offset + DA converter (measured, split evenly) */
+static int gInLatency = 41;           /* reported: AD converter (measured, split evenly) */
 
 /* ------------------------------------------------------------------ state */
 
@@ -129,6 +131,8 @@ struct EngineState {
     volatile uint64_t txSent, txLate, laps, rxPackets, rxData, rxFrames, rxDbcErr, rxReanchor;
     volatile uint64_t clipCalls, clipLate, convCalls, stamps;
     volatile int64_t clipAheadMin;
+    volatile int64_t inMarginMin;     /* frames between the end of an input read and the last received frame */
+    volatile uint64_t inLate;         /* input reads that reached past the received frames */
     volatile uint64_t txCbGapMaxNs, rxCbGapMaxNs, txCbLast, rxCbLast;
     volatile uint32_t lastTxTs, lastRxTs;   /* raw, for checking the time stamp format */
 };
@@ -507,7 +511,15 @@ IOReturn com_mbox3pro_Engine::convertInputSamples(const void *sampleBuf, void *d
     if (first + n > NFRAMES) n = NFRAMES - first;
     IOAF_NativeInt32ToFloat32((const SInt32 *)sampleBuf + (size_t)first * CH, (Float32 *)destBuf, n * CH);
     EngineState *e = gE;
-    if (e) e->convCalls++;
+    if (e) {
+        e->convCalls++;
+        if (e->rxAnchored) {
+            int64_t have = (int64_t)(e->inPos % NFRAMES);
+            int64_t margin = (have - (int64_t)(first + n) + 2 * (int64_t)NFRAMES) % NFRAMES;
+            if (margin > NFRAMES / 2) { margin -= NFRAMES; e->inLate++; }
+            if (margin < e->inMarginMin) e->inMarginMin = margin;
+        }
+    }
     return kIOReturnSuccess;
 }
 
@@ -577,6 +589,7 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     bzero(e, sizeof *e);
     e->node = node; e->txChan = txChan; e->rxChan = rxChan; e->sytLatency = syt;
     e->clipAheadMin = INT64_MAX;
+    e->inMarginMin = INT64_MAX;
     for (unsigned s = 0, k = 0; s < TX_SLOTS; s++) if (slot_is_data(s)) e->dslot[k++] = (uint16_t)s;
     for (unsigned s = 0; s < TX_SLOTS; s++) { e->txTs[s] = 0xffffffffu; e->txLastCycle[s] = 0xffff; }
     for (unsigned i = 0; i < RX_PACKETS; i++) e->rxTs[i] = 0xffffffffu;
@@ -784,6 +797,8 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
     n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "Mbox3FW %s\n", KEXT_STAGE);
     n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "settings: out offset %d, in offset %d, reported latency out %d / in %d frames\n",
                   gOutOffset, gInOffset, gOutLatency, gInLatency);
+    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "reported to CoreAudio: round trip = 2 x buffer + %d frames (applies when the audio device is next created)\n",
+                  gOutOffset + gInOffset + gOutLatency + gInLatency);
     if (!e) {
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "engine: stopped (the daemon starts it with \"engine 1\" in /var/db/mbox3d.conf)\n");
     } else {
@@ -798,6 +813,8 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "CoreAudio: %llu time stamps, %llu clip calls (%llu behind the send position), closest %lld frames ahead; %llu input reads\n",
                       (unsigned long long)e->stamps, (unsigned long long)e->clipCalls, (unsigned long long)e->clipLate,
                       (long long)(e->clipAheadMin == INT64_MAX ? 0 : e->clipAheadMin), (unsigned long long)e->convCalls);
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input reads: %llu past the received frames, closest %lld frames behind them\n",
+                      (unsigned long long)e->inLate, (long long)(e->inMarginMin == INT64_MAX ? 0 : e->inMarginMin));
         UInt32 ct = 0;
         e->ctl->getCycleTime(ct);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input position minus send position: %lld frames; send position %llu (lap %llu)\n",
@@ -823,6 +840,7 @@ static int sysctl_reset SYSCTL_HANDLER_ARGS
     EngineState *e = gE;
     if (v && e) {
         e->txLate = 0; e->rxDbcErr = 0; e->clipLate = 0; e->clipAheadMin = INT64_MAX;
+        e->inLate = 0; e->inMarginMin = INT64_MAX;
         e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0;
     }
     return 0;
