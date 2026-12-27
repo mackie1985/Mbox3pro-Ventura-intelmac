@@ -51,28 +51,58 @@ static const CGFloat kLayoutWidth = 1280.0;   /* the panel's .wrap max-width: th
     [NSApp activateIgnoringOtherApps:YES];
 }
 
-/* measure the panel at 100 % (laid out at the window's current width), then fit the window to it */
+/* Measure the panel at 100 % and fit the window to it, in two steps.
+ * 1. Width: the panel's cards are as wide as the window, but the strips in them are not, so the width is that of
+ *    the widest row of strips (its children's extent) plus the card's and the page's padding, or the header's if wider.
+ * 2. Height: lay the page out at that width (text can wrap differently), then take the bottom of .wrap. Not the
+ *    document's height: the page's body has min-height 100vh, so the document is never shorter than the window. */
+static NSString *const kWidthJS =
+    @"(function(){var px=function(e,a){return e?a.reduce(function(t,k){return t+(parseFloat(getComputedStyle(e)[k])||0);},0):0;};"
+     "var c=0;[].forEach.call(document.querySelectorAll('.strips'),function(s){var k=s.children;if(!k.length)return;"
+     "var l=s.getBoundingClientRect().left,r=0;[].forEach.call(k,function(e){r=Math.max(r,e.getBoundingClientRect().right);});"
+     "c=Math.max(c,r-l);});if(!c)return 0;"
+     "var card=document.querySelector('.card.master');"
+     "var cw=c+px(card,['paddingLeft','paddingRight','borderLeftWidth','borderRightWidth']);"
+     "var hw=0,hd=document.querySelector('header');if(hd)[].forEach.call(hd.children,function(e){"
+     "if(!e.classList.contains('spacer'))hw+=e.getBoundingClientRect().width+16;});"
+     "return Math.ceil(Math.max(cw,hw)+px(document.querySelector('.wrap'),['paddingLeft','paddingRight']));})()";
+static NSString *const kHeightJS =
+    @"(function(){var w=document.querySelector('.wrap');"
+     "return w?Math.ceil(w.getBoundingClientRect().bottom+window.scrollY):document.documentElement.scrollHeight;})()";
+
 - (void)measureAndFit
 {
+    [self measureAndFitTry:0];
+}
+
+- (void)measureAndFitTry:(int)tries
+{
     self.web.pageZoom = 1.0;
-    /* the height is the content's (.wrap, padding included), not the document's: the page's body has min-height 100vh,
-     * so the document is never shorter than the window it was measured in (that left empty space at the bottom) */
-    NSString *js = @"(function(){var d=document.documentElement,s=document.querySelector('.strips'),w=document.querySelector('.wrap');"
-                    "var extra=s?Math.max(0,s.scrollWidth-s.clientWidth):0;"
-                    "var h=w?Math.ceil(w.getBoundingClientRect().bottom+window.scrollY):d.scrollHeight;"
-                    "return [d.clientWidth+extra, h];})()";
-    [self.web evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
-        if (error || ![result isKindOfClass:[NSArray class]] || [(NSArray *)result count] != 2) return;
-        CGFloat w = [[(NSArray *)result objectAtIndex:0] doubleValue], h = [[(NSArray *)result objectAtIndex:1] doubleValue];
-        if (w < 200 || h < 200) return;
-        self.natural = NSMakeSize(w, h);
-        NSRect vis = (self.window.screen ?: [NSScreen mainScreen]).visibleFrame;
-        CGFloat chrome = self.window.frame.size.height - self.window.contentLayoutRect.size.height;
-        CGFloat scale = MIN(1.0, MIN(vis.size.width / self.natural.width, (vis.size.height - chrome) / self.natural.height));
-        self.window.contentAspectRatio = self.natural;
-        [self.window setContentSize:NSMakeSize(floor(self.natural.width * scale), floor(self.natural.height * scale))];
-        [self.window center];
-        [self applyZoom];
+    [self.web evaluateJavaScript:kWidthJS completionHandler:^(id wr, NSError *we) {
+        if (we || ![wr isKindOfClass:[NSNumber class]]) return;
+        CGFloat w = [wr doubleValue];
+        if (w == 0 && tries < 30) {   /* the page builds its strips after it loads: wait for them */
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(),
+                           ^{ [self measureAndFitTry:tries + 1]; });
+            return;
+        }
+        if (w < 300 || w > 4000) return;
+        [self.window setContentSize:NSMakeSize(w, MAX(self.web.bounds.size.height, 600))];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self.web evaluateJavaScript:kHeightJS completionHandler:^(id hr, NSError *he) {
+                if (he || ![hr isKindOfClass:[NSNumber class]]) return;
+                CGFloat h = [hr doubleValue];
+                if (h < 200) return;
+                self.natural = NSMakeSize(w, h);
+                NSRect vis = (self.window.screen ?: [NSScreen mainScreen]).visibleFrame;
+                CGFloat chrome = self.window.frame.size.height - self.window.contentLayoutRect.size.height;
+                CGFloat scale = MIN(1.0, MIN(vis.size.width / w, (vis.size.height - chrome) / h));
+                self.window.contentAspectRatio = self.natural;
+                [self.window setContentSize:NSMakeSize(floor(w * scale), floor(h * scale))];
+                [self.window center];
+                [self applyZoom];
+            }];
+        });
     }];
 }
 
