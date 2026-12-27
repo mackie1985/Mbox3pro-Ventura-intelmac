@@ -52,7 +52,8 @@
 #define M3_PREFILL_FRAMES 384u          /* silence queued ahead of the audio */
 #define M3_QUEUE_FRAMES 320u            /* what the pump keeps queued in the library; the daemon takes frame T when the device
                                            clock is at T + (prefill - queue), the time CoreAudio has to deliver it */
-#define M3_TX_AHEAD_SLOTS 64u           /* send look-ahead in slots of 125 us (5.5 frames each) */
+#define M3_TX_AHEAD_SLOTS 64u           /* send look-ahead in slots of 125 us (5.5 frames each) in ring mode */
+#define M3_TX_AHEAD_SLOTS_DIRECT 48u    /* the same in direct mode (6 ms; the IO thread's longest pause measured 4.5 ms with ProcessType Interactive) */
 #define M3_OUT_LATENCY_FOR(rate) (M3_PREFILL_FRAMES * M3_RATE_MULT(rate) + (rate) * 384u / 44100u)  /* 768 at 44100; the look-ahead part is 64 x 5.5 + about 32 frames of converters */
 #define M3_OUT_LATENCY M3_OUT_LATENCY_FOR(44100u)
 #define M3_OUT_LATENCY_DIRECT_FOR(rate) ((rate) * 384u / 44100u)  /* direct mode: no prefill, the look-ahead and the converters only */

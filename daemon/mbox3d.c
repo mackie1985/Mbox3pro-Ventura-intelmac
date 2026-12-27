@@ -61,7 +61,7 @@ static unsigned g_prefill = M3_PREFILL_FRAMES, g_queue = M3_QUEUE_FRAMES;       
 static void scale_for_rate(void) { g_prefill = g_prefill_base * M3_RATE_MULT(g_rate); g_queue = g_queue_base * M3_RATE_MULT(g_rate); }
 #define MAX_AUTO_RESTARTS 4
 static int g_auto_restarts;   /* restarts in a row that were made because the stream was unhealthy */
-static unsigned g_ahead = M3_TX_AHEAD_SLOTS;   /* send look-ahead in slots */
+static unsigned g_ahead;   /* send look-ahead in slots; 0 until set: then the mode's default (48 direct, 64 ring) or the conf value */
 static unsigned g_slack_base = M3_OUT_SLACK;   /* write slack of the plug-in's output cursor, frames at 44.1 / 48 kHz */
 static unsigned g_direct = 1;   /* 1: the library's IO thread reads and writes the shared rings itself (no pump, no prefill);
                                    0: the older ring mode with the pump thread ("direct 0" in mbox3d.conf) */
@@ -483,9 +483,9 @@ static void *pump_thread(void *arg)
         }
         {
             int extra = (int)g_prefill - (int)g_queue;
-            /* direct mode keeps the same lead as ring mode (prefill - queue + slack = 64 + 256 by default): that is the
-             * lead that gave no late writes with a DAW at buffer 128; with only the slack it would be 64 frames tighter */
-            if (extra < 0) extra = 0;
+            /* the (prefill - queue) part only exists in ring mode. Direct mode: frames + safety + slack 256 alone was
+             * measured clean (Pro Tools at buffer 64, no dropouts, round trip about 1280 at 128 with look-ahead 48) */
+            if (extra < 0 || g_direct) extra = 0;
             atomic_store(&g_shm->out_lead_extra, (uint32_t)extra + g_slack_base * M3_RATE_MULT(g_rate));
             /* what the plug-in reports: the prefill only exists in ring mode; the look-ahead part follows AHEAD */
             uint32_t ol = (g_direct ? 0u : g_prefill) + (uint32_t)((g_ahead * 11u / 2u + 32u) * M3_RATE_MULT(g_rate));
@@ -554,6 +554,7 @@ int main(void)
     mbox3_set_log(log_cb);
     load_prior();
     load_conf();
+    if (!g_ahead) g_ahead = g_direct ? M3_TX_AHEAD_SLOTS_DIRECT : M3_TX_AHEAD_SLOTS;
     scale_for_rate();
     if (g_direct) fprintf(stderr, "mbox3d: direct mode, send look-ahead %u slots, write slack %u frames\n", g_ahead, g_slack_base);
     else fprintf(stderr, "mbox3d: ring mode, prefill %u frames, queue %u frames, send look-ahead %u slots, write slack %u frames\n", g_prefill, g_queue, g_ahead, g_slack_base);
