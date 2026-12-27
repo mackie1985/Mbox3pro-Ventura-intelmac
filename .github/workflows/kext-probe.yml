@@ -32,8 +32,13 @@ jobs:
           kmutil showloaded 2>/dev/null | grep -i -E 'firewire|audio' || true
       - name: Build the minimal kext
         run: sh kext/build.sh
+      - name: Zip the kext with the load test
+        run: |
+          out=dist/Mbox3FW-kext-$(cat VERSION)-stage0
+          mkdir -p "$out"; ditto build/kext/Mbox3FW.kext "$out/Mbox3FW.kext"; cp kext/load-test.sh "$out/"; chmod 755 "$out/load-test.sh"
+          (cd dist && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$(basename "$out").zip")
       - uses: actions/upload-artifact@v4
         with:
           name: Mbox3FW-kext
-          path: build/kext
-          if-no-files-found: warn
+          path: dist/Mbox3FW-kext-*.zip
+          if-no-files-found: error
