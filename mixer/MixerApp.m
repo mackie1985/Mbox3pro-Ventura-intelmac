@@ -3,14 +3,18 @@
 // Mbox3Mixer.app: the control panel the daemon serves (http://127.0.0.1:47310/) in a window of its own.
 // No audio goes through it: the daemon plays and keeps the mixer state with or without this app.
 // Closing the window quits the app. No menu bar icon, no login item.
+// The window opens at the panel's own size (smaller if the screen is smaller) and keeps that shape; resizing it
+// scales the whole panel instead of re-flowing it.
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
 
 static NSString *const kPanelURL = @"http://127.0.0.1:47310/";
+static const CGFloat kLayoutWidth = 1280.0;   /* the panel's .wrap max-width: the width it is laid out for */
 
-@interface MixerDelegate : NSObject <NSApplicationDelegate, WKNavigationDelegate>
+@interface MixerDelegate : NSObject <NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate>
 @property (strong) NSWindow *window;
 @property (strong) WKWebView *web;
+@property NSSize natural;   /* the panel's size at 100 %, zero until measured */
 @end
 
 @implementation MixerDelegate
@@ -25,7 +29,7 @@ static NSString *const kPanelURL = @"http://127.0.0.1:47310/";
 - (void)applicationDidFinishLaunching:(NSNotification *)note
 {
     (void)note;
-    NSRect frame = NSMakeRect(0, 0, 1100, 760);
+    NSRect frame = NSMakeRect(0, 0, kLayoutWidth, 800);
     self.window = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                         NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
@@ -33,16 +37,61 @@ static NSString *const kPanelURL = @"http://127.0.0.1:47310/";
                                                   defer:NO];
     self.window.title = @"Mbox 3 Pro Mixer";
     self.window.releasedWhenClosed = NO;
-    [self.window center];
-    [self.window setFrameAutosaveName:@"Mbox3MixerWindow"];
+    self.window.delegate = self;
+    self.window.backgroundColor = [NSColor colorWithCalibratedWhite:0.08 alpha:1.0];
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     self.web = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
     self.web.navigationDelegate = self;
+    self.web.allowsMagnification = NO;
     self.window.contentView = self.web;
+    [self.window center];
     [self buildMenu];
     [self.window makeKeyAndOrderFront:nil];
     [self load];
     [NSApp activateIgnoringOtherApps:YES];
+}
+
+/* measure the panel at 100 % (laid out at the window's current width), then fit the window to it */
+- (void)measureAndFit
+{
+    self.web.pageZoom = 1.0;
+    NSString *js = @"(function(){var d=document.documentElement,s=document.querySelector('.strips');"
+                    "var extra=s?Math.max(0,s.scrollWidth-s.clientWidth):0;"
+                    "return [d.clientWidth+extra, Math.max(d.scrollHeight, document.body.scrollHeight)];})()";
+    [self.web evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+        if (error || ![result isKindOfClass:[NSArray class]] || [(NSArray *)result count] != 2) return;
+        CGFloat w = [[(NSArray *)result objectAtIndex:0] doubleValue], h = [[(NSArray *)result objectAtIndex:1] doubleValue];
+        if (w < 200 || h < 200) return;
+        self.natural = NSMakeSize(w, h + 2);
+        NSRect vis = (self.window.screen ?: [NSScreen mainScreen]).visibleFrame;
+        CGFloat chrome = self.window.frame.size.height - self.window.contentLayoutRect.size.height;
+        CGFloat scale = MIN(1.0, MIN(vis.size.width / self.natural.width, (vis.size.height - chrome) / self.natural.height));
+        self.window.contentAspectRatio = self.natural;
+        [self.window setContentSize:NSMakeSize(floor(self.natural.width * scale), floor(self.natural.height * scale))];
+        [self.window center];
+        [self applyZoom];
+    }];
+}
+
+- (void)applyZoom
+{
+    if (self.natural.width <= 0) return;
+    CGFloat z = self.web.bounds.size.width / self.natural.width;
+    if (z > 0.2 && z < 4.0) self.web.pageZoom = z;
+}
+
+- (void)windowDidResize:(NSNotification *)note
+{
+    (void)note;
+    [self applyZoom];
+}
+
+- (void)webView:(WKWebView *)w didFinishNavigation:(WKNavigation *)n
+{
+    (void)n;
+    if (![w.URL.host isEqualToString:@"127.0.0.1"]) return;   /* the "not running" page */
+    if (self.natural.width <= 0) [self measureAndFit];
+    else [self applyZoom];
 }
 
 /* the daemon is not there (yet): say so and try again every 2 s */
@@ -52,7 +101,7 @@ static NSString *const kPanelURL = @"http://127.0.0.1:47310/";
     NSString *msg = ja ? @"ドライバにつながりません。Mbox 3 Pro の電源とケーブルを確かめてください。つながると自動でミキサーが開きます。"
                        : @"Cannot reach the driver. Check that the Mbox 3 Pro is on and connected; the mixer opens by itself once it is.";
     NSString *html = [NSString stringWithFormat:
-        @"<html><body style='font:15px -apple-system;color:#888;display:flex;align-items:center;justify-content:center;height:90vh'>"
+        @"<html><body style='font:15px -apple-system;color:#888;background:#141414;display:flex;align-items:center;justify-content:center;height:90vh'>"
         @"<p>%@</p></body></html>", msg];
     [self.web loadHTMLString:html baseURL:nil];
     __weak MixerDelegate *weakSelf = self;
@@ -85,6 +134,8 @@ static NSString *const kPanelURL = @"http://127.0.0.1:47310/";
     NSMenu *appMenu = [[NSMenu alloc] init];
     NSMenuItem *reload = [appMenu addItemWithTitle:@"Reload" action:@selector(reload:) keyEquivalent:@"r"];
     reload.target = self;
+    NSMenuItem *fit = [appMenu addItemWithTitle:@"Actual Size" action:@selector(actualSize:) keyEquivalent:@"0"];
+    fit.target = self;
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Quit Mbox 3 Pro Mixer" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = appMenu;
@@ -108,6 +159,16 @@ static NSString *const kPanelURL = @"http://127.0.0.1:47310/";
 {
     (void)sender;
     [self load];
+}
+
+/* back to the panel's own size (or as large as the screen allows): lay it out at full width and measure again */
+- (void)actualSize:(id)sender
+{
+    (void)sender;
+    self.natural = NSZeroSize;
+    self.window.resizeIncrements = NSMakeSize(1.0, 1.0);   /* drops the aspect-ratio lock until measured again */
+    [self.window setContentSize:NSMakeSize(kLayoutWidth, self.web.bounds.size.height)];
+    [self measureAndFit];
 }
 
 @end

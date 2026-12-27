@@ -73,11 +73,21 @@ build/mbox3d: daemon/mbox3d.c daemon/ctlserver.c daemon/ctlserver.h driver/proto
 .PHONY: mixer
 mixer: build/Mbox3Mixer.app
 
-build/Mbox3Mixer.app: mixer/MixerApp.m mixer/Info.plist VERSION
-	mkdir -p $@/Contents/MacOS
+build/Mbox3Mixer.app: mixer/MixerApp.m mixer/Info.plist VERSION build/AppIcon.icns
+	mkdir -p $@/Contents/MacOS $@/Contents/Resources
 	$(CC) -fobjc-arc -Wall -Wextra -O2 -o $@/Contents/MacOS/Mbox3Mixer mixer/MixerApp.m \
 	  -framework Cocoa -framework WebKit
 	sed "s/@VERSION@/$$(cat VERSION)/" mixer/Info.plist > $@/Contents/Info.plist
+	cp build/AppIcon.icns $@/Contents/Resources/AppIcon.icns
+
+# the app icon, from the 1024 px master (sips and iconutil come with macOS)
+build/AppIcon.icns: mixer/AppIcon-1024.png
+	mkdir -p build/AppIcon.iconset
+	for s in 16 32 128 256 512; do \
+	  sips -z $$s $$s mixer/AppIcon-1024.png --out build/AppIcon.iconset/icon_$${s}x$${s}.png >/dev/null; \
+	  d=$$((s * 2)); sips -z $$d $$d mixer/AppIcon-1024.png --out build/AppIcon.iconset/icon_$${s}x$${s}@2x.png >/dev/null; \
+	done
+	iconutil -c icns build/AppIcon.iconset -o $@
 
 build/m3_shm_check: tools/m3_shm_check.c driver/proto.h
 	@mkdir -p build

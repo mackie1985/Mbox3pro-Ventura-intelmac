@@ -12,6 +12,8 @@
     <string>Mbox 3 Pro Mixer</string>
     <key>CFBundleDisplayName</key>
     <string>Mbox 3 Pro Mixer</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
