@@ -1,0 +1,40 @@
+# Kernel driver track (branch exp/kext)
+
+Experimental. Nothing here is in the package yet. Intel Macs only (Apple Silicon keeps the user-space driver).
+
+## Why
+
+v0.4.1 measures about 1060 samples round trip at 44.1 kHz with a 128-frame buffer. About 2 x 128 + 100 of that is
+CoreAudio's two buffers and the hardware (Avid's driver on Windows: 356 at 128). The other ~700 frames are this
+driver's own margins (driver/proto.h): output safety 192, write slack 128, send look-ahead 24 slots (~132),
+input read target 256. They exist because a user-space IO thread services the FireWire DMA (wakes every 1 ms,
+pauses up to 1.8 ms) and because audio crosses two processes.
+
+Avid's own Mac driver (MboxPro_OSX 1.3.6, looked at through its Info.plist and file types only, no code) is an
+IOKit kext on IOAudioFamily + IOFireWireFamily, matched on the FireWire device (vendor 0xA07E, model 4), with a
+small HAL helper plug-in. Its control panel and helper are 32-bit only, so on Ventura the device shows up but
+stays silent (nothing sets up routing).
+
+## Stages
+
+0. Load test: a kext that only logs. Done (Ventura 13.7.8, SIP kext signing off; first load needs approval
+   in Privacy & Security and a restart; every new build needs that again).
+1. Receive timing: a multi-isoch receive listener next to the daemon (0.5.0d1/d2). Result (60 s, latency 4 cycles):
+   when it receives, the kernel sees a packet on average ~0.2 ms after it was on the bus, 99.99 % within 1 ms
+   (d2: 24 of 278k packets took 1-2 ms). The listener loses the stream for ~2.8 s every ~6-7 s whatever its
+   buffer size, while the daemon's own receive is unaffected: most likely two receivers on one channel in the
+   controller. Not pursued: in stage 2 the kext owns the stream.
+2. Audio in the kernel, like Avid's: an IOAudioEngine kext with its own DCL programs.
+   - Output: the sample buffer is one lap of the send ring (640 slots = 80 ms; 3528 frames at 44.1 kHz, 3840 at
+     48 kHz), so frame f always sits in the same data slot; clipOutputSamples converts float to AM824 straight
+     into the packet payloads. CIP headers as in lib/mbox3.c tx_fill_slot (DBC per lap, SYT from the slot pattern).
+     takeTimeStamp when slot 0 goes out. Sample offset ~1 ms.
+   - Input: decode received packets in the DCL callbacks (every 4 cycles) into the input buffer, placed by the
+     data block counter; convertInputSamples reads it.
+   - Control stays in the daemon (owner, clock, router, stream format, mixer, panel). New daemon mode
+     ("engine kernel" in mbox3d.conf): allocate the iso channels with IRM only, write them to the device, hand
+     channel/node/rate to the kext, start; no shared-memory audio, and the HAL plug-in hides its device.
+     The kext must not open the IOFireWireDevice (the daemon has it open).
+   - First 44.1 kHz only; then 48 / 88.2 / 96.
+3. Tighten the sample offset and measure with RTL Utility against v0.4.1.
+4. Decide about the package (kext optional, uninstall, OCLP notes).
