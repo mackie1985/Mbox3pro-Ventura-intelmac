@@ -828,12 +828,22 @@ static IOReturn k_dev_rx_allocate(IOFireWireLibIsochPortRef p, IOFWSpeed speed, 
 }
 static IOReturn k_host_allocate(IOFireWireLibIsochPortRef p, IOFWSpeed speed, UInt32 chan) { (void)p; (void)speed; (void)chan; return kIOReturnSuccess; }
 static IOReturn k_host_simple(IOFireWireLibIsochPortRef p) { (void)p; return kIOReturnSuccess; }
+/* With no local port on the channel, the channel asks the remote ports which speeds and channels they support;
+ * without this handler the answer is none (AllocateChannel -> 0xe00002be, kIOReturnNoResources). */
+static IOReturn k_supported(IOFireWireLibIsochPortRef p, IOFWSpeed *speed, UInt64 *chans)
+{
+    (void)p;
+    *speed = kFWSpeed400MBit;
+    *chans = ~0ull;
+    return kIOReturnSuccess;
+}
 
 static IOFireWireLibRemoteIsochPortRef k_host_port(IOFireWireLibDeviceRef dev, bool talking)
 {
     IOFireWireLibRemoteIsochPortRef r = (*dev)->CreateRemoteIsochPort(dev, talking,
         CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
     if (!r) return NULL;
+    (*r)->SetGetSupportedHandler(r, k_supported);
     (*r)->SetAllocatePortHandler(r, k_host_allocate);
     (*r)->SetReleasePortHandler(r, k_host_simple);
     (*r)->SetStartHandler(r, k_host_simple);
@@ -853,6 +863,7 @@ static int kernel_begin(mbox3 *m)
     m->rx_remote = (*dev)->CreateRemoteIsochPort(dev, true, CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
     m->k_rx_host = k_host_port(dev, false);
     if (!m->rx_ch || !m->rx_remote || !m->k_rx_host) ISO_FAIL("kernel rx: channel or ports");
+    (*m->rx_remote)->SetGetSupportedHandler(m->rx_remote, k_supported);
     (*m->rx_remote)->SetAllocatePortHandler(m->rx_remote, k_dev_tx_allocate);
     (*m->rx_remote)->SetReleasePortHandler(m->rx_remote, tx_on_release);
     (*m->rx_remote)->SetStartHandler(m->rx_remote, on_start);
@@ -869,6 +880,7 @@ static int kernel_begin(mbox3 *m)
     m->tx_remote = (*dev)->CreateRemoteIsochPort(dev, false, CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
     m->k_tx_host = k_host_port(dev, true);
     if (!m->tx_ch || !m->tx_remote || !m->k_tx_host) ISO_FAIL("kernel tx: channel or ports");
+    (*m->tx_remote)->SetGetSupportedHandler(m->tx_remote, k_supported);
     (*m->tx_remote)->SetAllocatePortHandler(m->tx_remote, k_dev_rx_allocate);
     (*m->tx_remote)->SetReleasePortHandler(m->tx_remote, rx_on_release);
     (*m->tx_remote)->SetStartHandler(m->tx_remote, on_start);
