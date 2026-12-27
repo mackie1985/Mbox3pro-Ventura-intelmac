@@ -4,6 +4,7 @@ name: Release
 #   Actions tab > Release > Run workflow
 #     version  the tag to create, e.g. v0.3.0-beta.3 (leave it empty to use "v" + the VERSION file)
 #     draft    ticked: a private draft you can check on the Releases page and publish later
+# Title and notes come from docs/release-notes/<tag>.md when that file exists (else GitHub's generated notes).
 # A version with a "-" in it (e.g. -beta.3) is marked as a pre-release.
 on:
   workflow_dispatch:
@@ -53,5 +54,13 @@ jobs:
           DRAFT: ${{ github.event.inputs.draft == 'true' && '--draft' || '' }}
         run: |
           case "$TAG" in *-*) PRE=--prerelease ;; *) PRE= ;; esac
-          gh release create "$TAG" build/Mbox3pro-Ventura-intelmac-*.pkg --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" --title "$TAG" --generate-notes $DRAFT $PRE
+          notes="docs/release-notes/$TAG.md"   # first line "# title", then a blank line, then the notes
+          if [ -f "$notes" ]; then
+            title=$(head -n 1 "$notes" | sed 's/^# *//')
+            tail -n +3 "$notes" > "$RUNNER_TEMP/notes.md"
+            gh release create "$TAG" build/Mbox3pro-Ventura-intelmac-*.pkg --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$title" --notes-file "$RUNNER_TEMP/notes.md" $DRAFT $PRE
+          else
+            gh release create "$TAG" build/Mbox3pro-Ventura-intelmac-*.pkg --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "$TAG" --generate-notes $DRAFT $PRE
+          fi
