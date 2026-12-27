@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/.."
 SDK=$(xcrun --show-sdk-path)
 K="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
-VER=$(cat VERSION)
+VER=$(cat kext/VERSION)
 OUT=build/kext/Mbox3FW.kext
 rm -rf build/kext; mkdir -p "$OUT/Contents/MacOS"
 xcrun clang++ -arch x86_64 -mmacosx-version-min=12.0 -std=gnu++17 -O2 -g \
@@ -32,7 +32,7 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=12.0 -mkernel -nostdlib -fapple-
   -Xlinker -kext -Xlinker -export_dynamic \
   build/kext/Mbox3FW.o build/kext/kmod_info.o -lkmodc++ -lkmod -lcc_kext \
   -o "$OUT/Contents/MacOS/Mbox3FW"
-BV=$(echo "$VER" | sed 's/-.*//')
+BV=$VER
 sed -e "s/@VERSION@/$VER/" -e "s/@BUNDLEVERSION@/$BV/" kext/Info.plist > "$OUT/Contents/Info.plist"
 codesign -s - -f "$OUT"
 file "$OUT/Contents/MacOS/Mbox3FW"

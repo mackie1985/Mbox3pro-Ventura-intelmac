@@ -45,8 +45,8 @@ jobs:
         run: sh kext/build.sh
       - name: Zip the kext with the load test
         run: |
-          out=dist/Mbox3FW-kext-$(cat VERSION)-stage0
-          mkdir -p "$out"; ditto build/kext/Mbox3FW.kext "$out/Mbox3FW.kext"; cp kext/load-test.sh "$out/"; chmod 755 "$out/load-test.sh"
+          out=dist/Mbox3FW-kext-$(cat kext/VERSION)
+          mkdir -p "$out"; ditto build/kext/Mbox3FW.kext "$out/Mbox3FW.kext"; cp kext/load-test.sh kext/rx-test.sh "$out/"; chmod 755 "$out"/*.sh
           (cd dist && ditto -c -k --sequesterRsrc --keepParent "$(basename "$out")" "$(basename "$out").zip")
       - uses: actions/upload-artifact@v4
         with:
