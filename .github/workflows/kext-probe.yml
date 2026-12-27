@@ -22,6 +22,17 @@ jobs:
           echo "--- IOKit/avc";      ls "$K/IOKit/avc" 2>&1 | head -40
           ls /Library/Developer/KDKs 2>&1 || true
           xcodebuild -showsdks || true
+      - name: Print the FireWire kernel headers the engine uses
+        run: |
+          K="$(xcrun --show-sdk-path)/System/Library/Frameworks/Kernel.framework/Headers/IOKit/firewire"
+          for f in IOFireWireMultiIsochReceive.h IOFireWireController.h IOFireWireBus.h IOFWDCLPool.h IOFWDCL.h IOFWLocalIsochPort.h IOFWIsochChannel.h IOFWDCLProgram.h; do
+            echo "===== $f"; grep -v '^[[:space:]]*$' "$K/$f"
+          done > build-headers.txt
+          wc -l build-headers.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fw-headers
+          path: build-headers.txt
       - name: Kexts on the runner
         run: |
           for k in IOFireWireFamily IOAudioFamily IOAVCFamily IOFireWireAVC; do
