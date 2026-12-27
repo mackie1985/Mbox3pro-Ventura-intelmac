@@ -54,7 +54,7 @@ static const CGFloat kLayoutWidth = 1280.0;   /* the panel's .wrap max-width: th
 /* Measure the panel at 100 % and fit the window to it, in two steps.
  * 1. Width: the panel's cards are as wide as the window, but the strips in them are not, so the width is that of
  *    the widest row of strips (its children's extent) plus the card's and the page's padding, or the header's if wider.
- * 2. Height: lay the page out at that width (text can wrap differently), then take the bottom of .wrap. Not the
+ * 2. Height: lay the page out at that width (text can wrap differently), then take the bottom of .grid. Not the
  *    document's height: the page's body has min-height 100vh, so the document is never shorter than the window. */
 static NSString *const kWidthJS =
     @"(function(){var px=function(e,a){return e?a.reduce(function(t,k){return t+(parseFloat(getComputedStyle(e)[k])||0);},0):0;};"
@@ -66,9 +66,13 @@ static NSString *const kWidthJS =
      "var hw=0,hd=document.querySelector('header');if(hd)[].forEach.call(hd.children,function(e){"
      "if(!e.classList.contains('spacer'))hw+=e.getBoundingClientRect().width+16;});"
      "return Math.ceil(Math.max(cw,hw)+px(document.querySelector('.wrap'),['paddingLeft','paddingRight']));})()";
+/* the bottom of the content (.grid) plus the same margin the page keeps at the sides (.wrap's left padding, 16 px):
+ * .wrap itself ends 40 px lower (its bottom padding), which showed as extra space under the mixer */
 static NSString *const kHeightJS =
-    @"(function(){var w=document.querySelector('.wrap');"
-     "return w?Math.ceil(w.getBoundingClientRect().bottom+window.scrollY):document.documentElement.scrollHeight;})()";
+    @"(function(){var w=document.querySelector('.wrap'),g=document.querySelector('.grid');"
+     "if(!w||!g)return document.documentElement.scrollHeight;"
+     "var side=parseFloat(getComputedStyle(w).paddingLeft)||0;"
+     "return Math.ceil(g.getBoundingClientRect().bottom+window.scrollY+side);})()";
 
 - (void)measureAndFit
 {
