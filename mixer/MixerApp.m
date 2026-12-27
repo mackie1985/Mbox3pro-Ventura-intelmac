@@ -55,14 +55,17 @@ static const CGFloat kLayoutWidth = 1280.0;   /* the panel's .wrap max-width: th
 - (void)measureAndFit
 {
     self.web.pageZoom = 1.0;
-    NSString *js = @"(function(){var d=document.documentElement,s=document.querySelector('.strips');"
+    /* the height is the content's (.wrap, padding included), not the document's: the page's body has min-height 100vh,
+     * so the document is never shorter than the window it was measured in (that left empty space at the bottom) */
+    NSString *js = @"(function(){var d=document.documentElement,s=document.querySelector('.strips'),w=document.querySelector('.wrap');"
                     "var extra=s?Math.max(0,s.scrollWidth-s.clientWidth):0;"
-                    "return [d.clientWidth+extra, Math.max(d.scrollHeight, document.body.scrollHeight)];})()";
+                    "var h=w?Math.ceil(w.getBoundingClientRect().bottom+window.scrollY):d.scrollHeight;"
+                    "return [d.clientWidth+extra, h];})()";
     [self.web evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
         if (error || ![result isKindOfClass:[NSArray class]] || [(NSArray *)result count] != 2) return;
         CGFloat w = [[(NSArray *)result objectAtIndex:0] doubleValue], h = [[(NSArray *)result objectAtIndex:1] doubleValue];
         if (w < 200 || h < 200) return;
-        self.natural = NSMakeSize(w, h + 2);
+        self.natural = NSMakeSize(w, h);
         NSRect vis = (self.window.screen ?: [NSScreen mainScreen]).visibleFrame;
         CGFloat chrome = self.window.frame.size.height - self.window.contentLayoutRect.size.height;
         CGFloat scale = MIN(1.0, MIN(vis.size.width / self.natural.width, (vis.size.height - chrome) / self.natural.height));
