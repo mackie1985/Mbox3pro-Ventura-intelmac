@@ -46,7 +46,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.6.0d1 (stage 2: kernel audio engine, 44.1 kHz)"
+#define KEXT_STAGE "0.6.0d2 (stage 2: kernel audio engine, 44.1 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -85,6 +85,9 @@ static int gInLatency = 64;
 
 /* ------------------------------------------------------------------ state */
 
+struct EngineState;
+struct CbGroup { EngineState *e; unsigned first; };   /* one per callback DCL: which DCLs to update before reading */
+
 struct EngineState {
     IOFireWireController *ctl;
     IOBufferMemoryDescriptor *txMD, *rxMD;
@@ -102,6 +105,8 @@ struct EngineState {
     uint32_t txLap[TX_SLOTS];
     uint16_t txLastCycle[TX_SLOTS];
     uint16_t dslot[DATA_PER_LAP];     /* data packet k -> slot */
+    CbGroup txGroup[TX_SLOTS / TX_CB_EVERY];
+    CbGroup rxGroup[RX_PACKETS / RX_CB_EVERY];
     unsigned txNext, rxNext;
     uint32_t node, txChan, rxChan, sytLatency;
 
@@ -242,7 +247,11 @@ static void tx_silence(EngineState *e, unsigned s)
 
 static void tx_callback(void *refcon)
 {
-    EngineState *e = (EngineState *)refcon;
+    CbGroup *g = (CbGroup *)refcon;
+    EngineState *e = g->e;
+    /* bring the time stamps of this group's DCLs up to date (IOFWDCL::appendUpdateList, which would do this before
+     * the callback, is not exported on macOS 13; update() is virtual, so it needs no import) */
+    for (unsigned j = g->first; j < g->first + TX_CB_EVERY; j++) e->txDcl[j]->update();
     uint64_t t = now_ns();
     if (e->txCbLast && t - e->txCbLast > e->txCbGapMaxNs) e->txCbGapMaxNs = t - e->txCbLast;
     e->txCbLast = t;
@@ -291,7 +300,9 @@ static void tx_callback(void *refcon)
 
 static void rx_callback(void *refcon)
 {
-    EngineState *e = (EngineState *)refcon;
+    CbGroup *g = (CbGroup *)refcon;
+    EngineState *e = g->e;
+    for (unsigned j = g->first; j < g->first + RX_CB_EVERY; j++) e->rxDcl[j]->update();
     uint64_t t = now_ns();
     if (e->rxCbLast && t - e->rxCbLast > e->rxCbGapMaxNs) e->rxCbGapMaxNs = t - e->rxCbLast;
     e->rxCbLast = t;
@@ -601,9 +612,10 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     }
     e->txDcl[TX_SLOTS - 1]->setBranch(e->txDcl[0]);
     for (unsigned s = TX_CB_EVERY - 1; s < TX_SLOTS; s += TX_CB_EVERY) {
+        CbGroup *g = &e->txGroup[s / TX_CB_EVERY];
+        g->e = e; g->first = s + 1 - TX_CB_EVERY;
         e->txDcl[s]->setCallback(tx_callback);
-        e->txDcl[s]->setRefcon(e);
-        for (unsigned j = s + 1 - TX_CB_EVERY; j <= s; j++) e->txDcl[s]->appendUpdateList(e->txDcl[j]);
+        e->txDcl[s]->setRefcon(g);
     }
 
     /* receive program: 512 packets, 4 header bytes (the iso header) + payload, report every 4 */
@@ -619,9 +631,10 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     }
     e->rxDcl[RX_PACKETS - 1]->setBranch(e->rxDcl[0]);
     for (unsigned i = RX_CB_EVERY - 1; i < RX_PACKETS; i += RX_CB_EVERY) {
+        CbGroup *g = &e->rxGroup[i / RX_CB_EVERY];
+        g->e = e; g->first = i + 1 - RX_CB_EVERY;
         e->rxDcl[i]->setCallback(rx_callback);
-        e->rxDcl[i]->setRefcon(e);
-        for (unsigned j = i + 1 - RX_CB_EVERY; j <= i; j++) e->rxDcl[i]->appendUpdateList(e->rxDcl[j]);
+        e->rxDcl[i]->setRefcon(g);
     }
 
     /* ports */
