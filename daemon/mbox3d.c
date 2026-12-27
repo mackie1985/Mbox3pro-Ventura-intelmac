@@ -65,6 +65,7 @@ static unsigned g_ahead;   /* send look-ahead in slots; 0 until set: then the mo
 static unsigned g_slack_base = M3_OUT_SLACK;   /* write slack of the plug-in's output cursor, frames at 44.1 / 48 kHz */
 static unsigned g_direct = 1;   /* 1: the library's IO thread reads and writes the shared rings itself (no pump, no prefill);
                                    0: the older ring mode with the pump thread ("direct 0" in mbox3d.conf) */
+static unsigned g_engine;   /* exp/kext: 1 = the Mbox3FW kext does the audio ("engine 1" in the conf), 44.1 kHz only */
 
 /* Direct mode. The callbacks run on the library's real-time IO thread: copies and atomics only. */
 static struct {
@@ -135,6 +136,7 @@ static void load_conf(void)
         else if (!strcmp(key, "ahead") && v >= 24 && v <= 480) g_ahead = v;
         else if (!strcmp(key, "slack") && v <= 2048) g_slack_base = v;
         else if (!strcmp(key, "direct") && v <= 1) g_direct = v;
+        else if (!strcmp(key, "engine") && v <= 1) g_engine = v;
     }
     fclose(f);
 }
@@ -459,6 +461,30 @@ static void run_session(mbox3 *m)
     atomic_store(&h->state, M3_STATE_NO_DEVICE);
 }
 
+/* exp/kext: the kext streams; the daemon only watches that frames keep arriving and serves the control panel */
+static void run_kernel_session(mbox3 *m)
+{
+    m3_shm_header *h = g_shm;
+    uint64_t last_frames = 0, last_progress = uptime_ns(), last_log = last_progress;
+    while (!g_quit) {
+        atomic_fetch_add(&h->heartbeat, 1);
+        mbox3_stats st;
+        mbox3_get_stats(m, &st);
+        uint64_t t = uptime_ns();
+        if (st.capture_frames != last_frames) { last_frames = st.capture_frames; last_progress = t; }
+        else if (t - last_progress > 2000000000ull) {
+            fprintf(stderr, "mbox3d: kernel engine: no frames from the device for 2 s, restarting\n");
+            break;
+        }
+        if (t - last_log >= 600000000000ull) {
+            last_log = t;
+            fprintf(stderr, "mbox3d: kernel engine: %llu frames received; details: sysctl debug.mbox3fw.report\n", (unsigned long long)last_frames);
+        }
+        atomic_store(&h->clock_locked, (uint32_t)st.clock_locked);
+        sleep_ms(100);
+    }
+}
+
 static void *pump_thread(void *arg)
 {
     (void)arg;
@@ -478,7 +504,8 @@ static void *pump_thread(void *arg)
         if (waiting) { waiting = 0; fprintf(stderr, "mbox3d: device found again\n"); }
         {
             uint32_t rq = atomic_load(&g_shm->req_rate);
-            if (M3_RATE_OK(rq) && rq != g_rate) { g_rate = rq; load_prior(); }
+            if (g_engine) g_rate = 44100;     /* the kernel engine is 44.1 kHz only for now */
+            else if (M3_RATE_OK(rq) && rq != g_rate) { g_rate = rq; load_prior(); }
             scale_for_rate();
         }
         {
@@ -491,13 +518,17 @@ static void *pump_thread(void *arg)
             uint32_t ol = (g_direct ? 0u : g_prefill) + (uint32_t)((g_ahead * 11u / 2u + 32u) * M3_RATE_MULT(g_rate));
             atomic_store(&g_shm->out_latency, ol);
         }
-        atomic_store(&g_shm->state, M3_STATE_STARTING);
+        /* kernel engine: the plug-in's device stays "no device" (silent); the kext publishes its own */
+        atomic_store(&g_shm->state, g_engine ? M3_STATE_NO_DEVICE : M3_STATE_STARTING);
         mbox3_config cfg = {0};
         cfg.sample_rate = g_rate;
         cfg.ring_frames = 16384 * M3_RATE_MULT(g_rate);   /* the same time span at 88.2 / 96 kHz: the pump starts reading about 0.35 s after the lock */
         cfg.prefill_frames = g_prefill;
         cfg.tx_ahead_slots = g_ahead;
-        if (g_direct) {
+        if (g_engine) {
+            cfg.prefill_frames = 0;
+            cfg.flags |= MBOX3_KERNEL_ENGINE;
+        } else if (g_direct) {
             cfg.prefill_frames = 0;
             cfg.direct_play = dio_play;
             cfg.direct_capture = dio_capture;
@@ -509,7 +540,8 @@ static void *pump_thread(void *arg)
             fprintf(stderr, "mbox3d: streaming at %u Hz\n", g_rate);
             atomic_store(&g_shm->cur_rate, g_rate);
             ctl_server_set_device(m, g_rate);
-            run_session(m);
+            if (g_engine) run_kernel_session(m);
+            else run_session(m);
         } else {
             fprintf(stderr, "mbox3d: start failed: %s\n", mbox3_strerror(rc));
             if (rc == MBOX3_ERR_LOCK) {
@@ -556,7 +588,8 @@ int main(void)
     load_conf();
     if (!g_ahead) g_ahead = g_direct ? M3_TX_AHEAD_SLOTS_DIRECT : M3_TX_AHEAD_SLOTS;
     scale_for_rate();
-    if (g_direct) fprintf(stderr, "mbox3d: direct mode, send look-ahead %u slots, write slack %u frames\n", g_ahead, g_slack_base);
+    if (g_engine) fprintf(stderr, "mbox3d: kernel engine mode (experimental): Mbox3FW.kext does the audio as \"Mbox 3 Pro (kernel)\", 44.1 kHz\n");
+    else if (g_direct) fprintf(stderr, "mbox3d: direct mode, send look-ahead %u slots, write slack %u frames\n", g_ahead, g_slack_base);
     else fprintf(stderr, "mbox3d: ring mode, prefill %u frames, queue %u frames, send look-ahead %u slots, write slack %u frames\n", g_prefill, g_queue, g_ahead, g_slack_base);
     fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame\n", g_prior_nsf);
     signal(SIGTERM, SIG_IGN);       /* handled by the dispatch source below */

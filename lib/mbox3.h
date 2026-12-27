@@ -60,7 +60,10 @@ enum {
 };
 
 enum {
-    MBOX3_NO_MIXER_DEFAULTS = 1u << 0  /* do not write the default mixer (out n <- in n) */
+    MBOX3_NO_MIXER_DEFAULTS = 1u << 0, /* do not write the default mixer (out n <- in n) */
+    MBOX3_KERNEL_ENGINE = 1u << 1      /* experimental (exp/kext): the Mbox3FW kext runs the isochronous streams and is the
+                                          CoreAudio device; the library only prepares the device, allocates the channels and
+                                          starts/stops them. 44.1 kHz only. The play/capture rings stay empty. */
 };
 
 /* Direct mode (optional): instead of the playback and capture rings, the IO thread calls these. play() is asked for

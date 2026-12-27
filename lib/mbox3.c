@@ -15,9 +15,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/thread_policy.h>
@@ -143,6 +145,12 @@ struct mbox3 {
     unsigned tx_lap[TX_SLOTS];
     uint16_t tx_last_cycle[TX_SLOTS];
     volatile uint32_t tx_ts[TX_SLOTS];
+
+    /* kernel engine mode (MBOX3_KERNEL_ENGINE): host-side stand-ins for the kext's ports, and the channels */
+    IOFireWireLibRemoteIsochPortRef k_rx_host, k_tx_host;
+    unsigned k_rx_chan, k_tx_chan;
+    int k_started;
+    uint64_t k_last_frames;
 
     /* statistics (written by the IO thread) */
     _Atomic uint64_t st_cap_frames, st_play_frames, st_cap_ns;
@@ -780,6 +788,131 @@ static void tx_service(mbox3 *m, bool consume)
     }
 }
 
+
+/* ------------------------------------------- kernel engine (exp/kext) */
+
+/* Request to the Mbox3FW kext, sysctl debug.mbox3fw.engine. Keep in step with kext/Mbox3FW.cpp. */
+struct m3k_engine_req {
+    uint32_t version, cmd, tx_chan, rx_chan, node, rate, syt_latency, reserved;
+};
+
+static int kernel_engine_cmd(mbox3 *m, unsigned cmd)
+{
+    struct m3k_engine_req q = { 1, cmd, m->k_tx_chan, m->k_rx_chan, m->node, g_rate, m->tx_latency, 0 };
+    if (sysctlbyname("debug.mbox3fw.engine", NULL, NULL, &q, sizeof q) != 0) {
+        int e = errno;
+        if (e == ENOENT) LOG("kernel engine: debug.mbox3fw.engine not found: is Mbox3FW.kext loaded?");
+        else LOG("kernel engine: %s failed: %s", cmd ? "start" : "stop", strerror(e));
+        return -1;
+    }
+    return 0;
+}
+
+static uint64_t kernel_rx_frames(void)
+{
+    uint64_t v = 0;
+    size_t len = sizeof v;
+    if (sysctlbyname("debug.mbox3fw.rx_frames", &v, &len, NULL, 0) != 0) return 0;
+    return v;
+}
+
+static IOReturn k_dev_tx_allocate(IOFireWireLibIsochPortRef p, IOFWSpeed speed, UInt32 chan)
+{
+    g_active->k_rx_chan = chan;          /* the device sends on it, the kext receives */
+    return tx_on_allocate(p, speed, chan);
+}
+static IOReturn k_dev_rx_allocate(IOFireWireLibIsochPortRef p, IOFWSpeed speed, UInt32 chan)
+{
+    g_active->k_tx_chan = chan;          /* the kext sends on it, the device receives */
+    return rx_on_allocate(p, speed, chan);
+}
+static IOReturn k_host_allocate(IOFireWireLibIsochPortRef p, IOFWSpeed speed, UInt32 chan) { (void)p; (void)speed; (void)chan; return kIOReturnSuccess; }
+static IOReturn k_host_simple(IOFireWireLibIsochPortRef p) { (void)p; return kIOReturnSuccess; }
+
+static IOFireWireLibRemoteIsochPortRef k_host_port(IOFireWireLibDeviceRef dev, bool talking)
+{
+    IOFireWireLibRemoteIsochPortRef r = (*dev)->CreateRemoteIsochPort(dev, talking,
+        CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
+    if (!r) return NULL;
+    (*r)->SetAllocatePortHandler(r, k_host_allocate);
+    (*r)->SetReleasePortHandler(r, k_host_simple);
+    (*r)->SetStartHandler(r, k_host_simple);
+    (*r)->SetStopHandler(r, k_host_simple);
+    return r;
+}
+
+/* Allocate both channels (the device-side handlers write the device's channel registers as before), start the kext's
+ * DMA on them, then start the channels (which enables the device's streams). */
+static int kernel_begin(mbox3 *m)
+{
+    IOFireWireLibDeviceRef dev = dice_device();
+    if (g_rate != 44100) { LOG("kernel engine: only 44.1 kHz in this version"); return -1; }
+    m->k_rx_chan = m->k_tx_chan = 0xffffffffu;
+
+    m->rx_ch = (*dev)->CreateIsochChannel(dev, true, rx_chan_payload(), kFWSpeed400MBit, CFUUIDGetUUIDBytes(kIOFireWireIsochChannelInterfaceID));
+    m->rx_remote = (*dev)->CreateRemoteIsochPort(dev, true, CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
+    m->k_rx_host = k_host_port(dev, false);
+    if (!m->rx_ch || !m->rx_remote || !m->k_rx_host) ISO_FAIL("kernel rx: channel or ports");
+    (*m->rx_remote)->SetAllocatePortHandler(m->rx_remote, k_dev_tx_allocate);
+    (*m->rx_remote)->SetReleasePortHandler(m->rx_remote, tx_on_release);
+    (*m->rx_remote)->SetStartHandler(m->rx_remote, on_start);
+    (*m->rx_remote)->SetStopHandler(m->rx_remote, on_stop);
+    if ((*m->rx_ch)->SetTalker(m->rx_ch, (IOFireWireLibIsochPortRef)m->rx_remote) != kIOReturnSuccess ||
+        (*m->rx_ch)->AddListener(m->rx_ch, (IOFireWireLibIsochPortRef)m->k_rx_host) != kIOReturnSuccess)
+        ISO_FAIL("kernel rx: SetTalker/AddListener");
+    {
+        IOReturn ar = (*m->rx_ch)->AllocateChannel(m->rx_ch);
+        if (ar != kIOReturnSuccess) { LOG("kernel rx: AllocateChannel returned 0x%08x", (unsigned)ar); (*m->rx_ch)->ReleaseChannel(m->rx_ch); ISO_FAIL("kernel rx: AllocateChannel"); }
+    }
+
+    m->tx_ch = (*dev)->CreateIsochChannel(dev, true, tx_chan_payload(), kFWSpeed400MBit, CFUUIDGetUUIDBytes(kIOFireWireIsochChannelInterfaceID));
+    m->tx_remote = (*dev)->CreateRemoteIsochPort(dev, false, CFUUIDGetUUIDBytes(kIOFireWireRemoteIsochPortInterfaceID));
+    m->k_tx_host = k_host_port(dev, true);
+    if (!m->tx_ch || !m->tx_remote || !m->k_tx_host) ISO_FAIL("kernel tx: channel or ports");
+    (*m->tx_remote)->SetAllocatePortHandler(m->tx_remote, k_dev_rx_allocate);
+    (*m->tx_remote)->SetReleasePortHandler(m->tx_remote, rx_on_release);
+    (*m->tx_remote)->SetStartHandler(m->tx_remote, on_start);
+    (*m->tx_remote)->SetStopHandler(m->tx_remote, on_stop);
+    if ((*m->tx_ch)->SetTalker(m->tx_ch, (IOFireWireLibIsochPortRef)m->k_tx_host) != kIOReturnSuccess ||
+        (*m->tx_ch)->AddListener(m->tx_ch, (IOFireWireLibIsochPortRef)m->tx_remote) != kIOReturnSuccess)
+        ISO_FAIL("kernel tx: SetTalker/AddListener");
+    {
+        IOReturn ar = (*m->tx_ch)->AllocateChannel(m->tx_ch);
+        if (ar != kIOReturnSuccess) { LOG("kernel tx: AllocateChannel returned 0x%08x", (unsigned)ar); (*m->tx_ch)->ReleaseChannel(m->tx_ch); ISO_FAIL("kernel tx: AllocateChannel"); }
+    }
+    if (m->k_rx_chan > 63 || m->k_tx_chan > 63) ISO_FAIL("kernel: no channel numbers from the allocation");
+
+    if (kernel_engine_cmd(m, 1) != 0) ISO_FAIL("kernel: the kext did not start");
+    m->k_started = 1;
+    m->k_last_frames = 0;
+    if ((*m->tx_ch)->Start(m->tx_ch) != kIOReturnSuccess) ISO_FAIL("kernel tx: Start");
+    if ((*m->rx_ch)->Start(m->rx_ch) != kIOReturnSuccess) ISO_FAIL("kernel rx: Start");
+    LOG("kernel engine: the kext sends on channel %u and receives on channel %u", m->k_tx_chan, m->k_rx_chan);
+    return 0;
+}
+
+static void kernel_end(mbox3 *m)
+{
+    if (m->rx_ch) (*m->rx_ch)->Stop(m->rx_ch);
+    if (m->tx_ch) (*m->tx_ch)->Stop(m->tx_ch);
+    if (m->k_started) { kernel_engine_cmd(m, 0); m->k_started = 0; }
+    rx_end(m);                            /* releases the channels (device registers back to unused) and the ports */
+    tx_end(m);
+    if (m->k_rx_host) { (*m->k_rx_host)->Release(m->k_rx_host); m->k_rx_host = NULL; }
+    if (m->k_tx_host) { (*m->k_tx_host)->Release(m->k_tx_host); m->k_tx_host = NULL; }
+}
+
+/* the kext's receive count stands in for the library's own */
+static void kernel_service(mbox3 *m)
+{
+    uint64_t f = kernel_rx_frames();
+    if (f != m->k_last_frames) {
+        m->k_last_frames = f;
+        atomic_store(&m->st_cap_frames, f);
+        atomic_store(&m->st_cap_ns, now_ns());
+    }
+}
+
 /* ------------------------------------------------- device preparation/start */
 
 static int prepare_device(mbox3 *m)
@@ -868,8 +1001,8 @@ static void clock_to_internal(mbox3 *m)
 static void teardown(mbox3 *m)
 {
     clock_to_internal(m);                 /* leave the device on its own crystal */
-    tx_end(m);
-    rx_end(m);
+    if (m->cfg.flags & MBOX3_KERNEL_ENGINE) kernel_end(m);
+    else { tx_end(m); rx_end(m); }
     free(m->cap_buf); m->cap_buf = NULL;
     free(m->play_buf); m->play_buf = NULL;
     g_active = NULL;
@@ -897,7 +1030,9 @@ static int bring_up(mbox3 *m)
 
     uint16_t node = 0;
     if (dice_local_node_id(&node) == 0) m->node = node;
-    if (rx_begin(m) != 0 || tx_begin(m) != 0) { rc = MBOX3_ERR_ISOCH; goto fail; }
+    if (m->cfg.flags & MBOX3_KERNEL_ENGINE) {
+        if (kernel_begin(m) != 0) { rc = MBOX3_ERR_ISOCH; goto fail; }
+    } else if (rx_begin(m) != 0 || tx_begin(m) != 0) { rc = MBOX3_ERR_ISOCH; goto fail; }
 
     m->t_start_ms = now_ms();
     m->t_clock_ms = 0;
@@ -1028,13 +1163,15 @@ static void *io_thread(void *arg)
             uint64_t ta = now_ns();
             /* wake on the hardware's completion report (every TX_CB_EVERY slots), not on a 2 ms timer: the
              * timeout only covers a missed report */
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true);
+            bool kern = (m->cfg.flags & MBOX3_KERNEL_ENGINE) != 0;
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, kern ? 0.005 : 0.002, kern ? false : true);
             uint64_t tb = now_ns();
             note_gap(m);
             bool run = state == ST_RUN;
-            rx_service(m, run);
+            if (kern) kernel_service(m);
+            else rx_service(m, run);
             uint64_t tc = now_ns();
-            tx_service(m, run);
+            if (!kern) tx_service(m, run);
             uint64_t td = now_ns();
             if (state == ST_WARMUP) {
                 int w = warmup_step(m);

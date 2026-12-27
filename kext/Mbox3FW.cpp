@@ -358,7 +358,6 @@ public:
                                  const IOAudioStreamFormat *streamFormat, IOAudioStream *audioStream) APPLE_KEXT_OVERRIDE;
     IOReturn performFormatChange(IOAudioStream *audioStream, const IOAudioStreamFormat *newFormat,
                                  const IOAudioSampleRate *newSampleRate) APPLE_KEXT_OVERRIDE;
-    bool driverDesiresHiResSampleIntervals(void) APPLE_KEXT_OVERRIDE { return false; }
 };
 OSDefineMetaClassAndStructors(com_mbox3pro_Engine, IOAudioEngine)
 

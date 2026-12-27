@@ -12,7 +12,7 @@ xcrun clang++ -arch x86_64 -mmacosx-version-min=12.0 -std=gnu++17 -O2 -g \
   -mkernel -fapple-kext -nostdlib -nostdinc -fno-rtti -fno-exceptions -fno-builtin \
   -DKERNEL -DKERNEL_PRIVATE=0 -DDRIVER_PRIVATE -DAPPLE -DNeXT \
   -isystem "$K" -I "$K/IOKit/firewire" \
-  -Wall -Wno-deprecated-declarations -Wno-inconsistent-missing-override \
+  -Wall -Wno-deprecated-declarations -Wno-inconsistent-missing-override -Wno-#warnings \
   -c kext/Mbox3FW.cpp -o build/kext/Mbox3FW.o
 # kmod_info: names the start/stop routines
 cat > build/kext/kmod_info.c <<C
