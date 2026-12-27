@@ -138,6 +138,7 @@ struct mbox3 {
     uint8_t *tx_buf;
     unsigned tx_next, tx_base, tx_latency;
     uint64_t tx_done, tx_fill;   /* absolute counts: slots completed, slots whose audio is decided */
+    uint64_t tx_pos;             /* direct mode: playback frames since audio started, silent slots included */
     unsigned tx_lap[TX_SLOTS];
     uint16_t tx_last_cycle[TX_SLOTS];
     volatile uint32_t tx_ts[TX_SLOTS];
@@ -334,6 +335,16 @@ static size_t ring_read(atomic_uint_fast64_t *wp, atomic_uint_fast64_t *rp, cons
     return n;
 }
 
+/* capture: into the ring, or to the caller in direct mode */
+static size_t cap_put(mbox3 *m, const int32_t *fr, size_t n)
+{
+    if (m->cfg.direct_capture) {
+        m->cfg.direct_capture(m->cfg.direct_ctx, fr, (unsigned)n);
+        return n;
+    }
+    return ring_write(&m->cap_w, &m->cap_r, m->cap_buf, m->ring_frames, fr, n);
+}
+
 size_t mbox3_write_frames(mbox3 *m, const int32_t *frames, size_t n)
 {
     if (!m || !m->play_buf) return 0;
@@ -525,7 +536,7 @@ static void rx_service(mbox3 *m, bool deliver)
                     int32_t zeros[16 * MBOX3_CHANNELS] = {0};
                     for (unsigned done = 0; done < gap; ) {
                         unsigned n = gap - done > nb8 ? nb8 : gap - done;
-                        size_t w = ring_write(&m->cap_w, &m->cap_r, m->cap_buf, m->ring_frames, zeros, n);
+                        size_t w = cap_put(m, zeros, n);
                         atomic_fetch_add(&m->st_cap_frames, w);
                         if (w < n) break;
                         done += n;
@@ -541,7 +552,7 @@ static void rx_service(mbox3 *m, bool deliver)
                         uint32_t q = dice_be32(cip + 8 + ((size_t)blk * 9 + ch) * 4);
                         fr[blk * MBOX3_CHANNELS + ch] = (int32_t)(q << 8) >> 8;
                     }
-                size_t w = ring_write(&m->cap_w, &m->cap_r, m->cap_buf, m->ring_frames, fr, nb8);
+                size_t w = cap_put(m, fr, nb8);
                 if (w < nb8) atomic_fetch_add(&m->st_overruns, (unsigned)(nb8 - w));
                 atomic_fetch_add(&m->st_cap_frames, w);
                 delivered++;
@@ -600,15 +611,20 @@ static void tx_fill_payload(mbox3 *m, unsigned s)
 {
     if (!slot_is_data(s)) return;
     uint8_t *b = m->tx_buf + (size_t)s * TX_STRIDE;
-    uint64_t avail = atomic_load_explicit(&m->play_w, memory_order_acquire) -
-                     atomic_load_explicit(&m->play_r, memory_order_relaxed);
     const unsigned nb = bpp();
-    if (avail < nb) {
-        atomic_fetch_add(&m->st_underruns, 1);   /* the slot keeps its silence, queued frames stay */
-        return;
-    }
     int32_t fr[16 * MBOX3_CHANNELS];
-    if (ring_read(&m->play_w, &m->play_r, m->play_buf, m->ring_frames, fr, nb) != nb) return;
+    if (m->cfg.direct_play) {
+        m->cfg.direct_play(m->cfg.direct_ctx, m->tx_pos, fr, nb);
+        m->tx_pos += nb;
+    } else {
+        uint64_t avail = atomic_load_explicit(&m->play_w, memory_order_acquire) -
+                         atomic_load_explicit(&m->play_r, memory_order_relaxed);
+        if (avail < nb) {
+            atomic_fetch_add(&m->st_underruns, 1);   /* the slot keeps its silence, queued frames stay */
+            return;
+        }
+        if (ring_read(&m->play_w, &m->play_r, m->play_buf, m->ring_frames, fr, nb) != nb) return;
+    }
     atomic_fetch_add(&m->st_play_frames, nb);
     for (unsigned blk = 0; blk < nb; blk++) {
         uint8_t *q = b + 8 + blk * 36;
@@ -751,7 +767,10 @@ static void tx_service(mbox3 *m, bool consume)
     while (m->tx_fill < m->tx_done + m->cfg.tx_ahead_slots) {
         unsigned s = (unsigned)(m->tx_fill % TX_SLOTS);
         if (m->tx_fill < m->tx_done) {
-            if (slot_is_data(s)) atomic_fetch_add(&m->st_underruns, 1);   /* already gone */
+            if (slot_is_data(s)) {
+                atomic_fetch_add(&m->st_underruns, 1);   /* already gone */
+                if (m->cfg.direct_play) m->tx_pos += bpp();   /* its device time passed all the same */
+            }
         } else {
             tx_fill_payload(m, s);
             atomic_thread_fence(memory_order_release);   /* the payload is written before the hardware can reach the slot */
@@ -1019,7 +1038,8 @@ static void *io_thread(void *arg)
                 if (w != 0) {
                     pthread_mutex_lock(&m->lock);
                     if (w > 0) {
-                        if (m->cfg.prefill_frames) {
+                        m->tx_pos = 0;
+                        if (m->cfg.prefill_frames && !m->cfg.direct_play) {
                             /* silence ahead of the audio: the app is still blocked in
                              * mbox3_start, so the IO thread may act as producer here */
                             static const int32_t zeros[256 * MBOX3_CHANNELS];
@@ -1165,6 +1185,7 @@ int mbox3_start(mbox3 *m, const mbox3_config *cfg)
     if (c.prefill_frames > c.ring_frames / 2) return MBOX3_ERR_ARG;
     if (c.tx_ahead_slots == 0) c.tx_ahead_slots = TX_AHEAD_DEFAULT;
     if (c.tx_ahead_slots < TX_AHEAD_MIN || c.tx_ahead_slots > TX_AHEAD_MAX) return MBOX3_ERR_ARG;
+    if (!c.direct_play != !c.direct_capture) return MBOX3_ERR_ARG;
 
     pthread_mutex_lock(&m->lock);
     if (m->state != ST_IDLE || m->cmd != CMD_NONE) {

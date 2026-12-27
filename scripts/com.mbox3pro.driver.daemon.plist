@@ -19,6 +19,10 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <!-- without a ProcessType launchd throttles the job lightly; that showed up as 8-11 ms pauses of the IO thread
+         (input dropouts at buffer 128). Interactive, like coreaudiod: measured 4.4 ms longest pause. -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardErrorPath</key>
     <string>/var/log/mbox3d.log</string>
     <key>StandardOutPath</key>

@@ -297,7 +297,13 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
     case kAudioStreamPropertyTerminalType:
         RET_VAL(UInt32, input ? kAudioStreamTerminalTypeLine : kAudioStreamTerminalTypeLine);
     case kAudioStreamPropertyStartingChannel: RET_VAL(UInt32, 1);
-    case kAudioStreamPropertyLatency: RET_VAL(UInt32, input ? M3_IN_LATENCY_FOR(atomic_load(&gRate)) : M3_OUT_LATENCY_FOR(atomic_load(&gRate)));
+    case kAudioStreamPropertyLatency: {
+        if (input) RET_VAL(UInt32, M3_IN_LATENCY_FOR(atomic_load(&gRate)));
+        /* the daemon says what its mode gives; without a daemon, the direct mode's value (the default) */
+        m3_shm_header *hl = gShm;
+        UInt32 ol = hl ? atomic_load_explicit(&hl->out_latency, memory_order_relaxed) : 0;
+        RET_VAL(UInt32, ol ? ol : M3_OUT_LATENCY_DIRECT_FOR(atomic_load(&gRate)));
+    }
     case kAudioStreamPropertyVirtualFormat:
     case kAudioStreamPropertyPhysicalFormat: { AudioStreamBasicDescription f = Format(); RET_BYTES(&f, sizeof(f)); }
     case kAudioStreamPropertyAvailableVirtualFormats:
@@ -568,8 +574,21 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
         if (!h) { memset(buf, 0, (size_t)frames * M3_CHANNELS * sizeof(float)); return 0; }
         const int32_t *cap = m3_cap_ring(h);
         const int64_t inBefore = gInNext;
-        int64_t t0 = Place(&gInNext, ci->mInputTime.mSampleTime, &h->in_jumps, NULL, NULL, NULL, NULL);
+        /* CoreAudio's input time, shifted by the offset fixed when the cursor was placed (see below), so that the jump
+         * check compares like with like */
+        static int64_t inOff;
+        int64_t t0 = Place(&gInNext, ci->mInputTime.mSampleTime + (double)inOff, &h->in_jumps, NULL, NULL, NULL, NULL);
         uint64_t w = atomic_load_explicit(&h->cap_w, memory_order_acquire);
+        /* When the cursor is (re)placed, put it at the target margin behind the daemon's write position, not at
+         * CoreAudio's own time: right after an IO start CoreAudio's time is off by up to thousands of frames, and the
+         * slow hold below then took seconds to pull the cursor in (or never did, past the jump tolerance), so the round
+         * trip came out different at every start (measured 1630 to 6540). Keep the offset between CoreAudio's time and
+         * the cursor from then on: without it every later cycle looked like a jump and was placed again, a click each. */
+        const int64_t inTarget = (int64_t)(M3_IN_SAFETY_FOR(atomic_load(&gRate)) + 64u * M3_RATE_MULT(atomic_load(&gRate)));
+        if (inBefore == NO_CURSOR || t0 != inBefore) {
+            t0 = (int64_t)w - (int64_t)frames - inTarget;
+            inOff = t0 - (int64_t)floor(ci->mInputTime.mSampleTime + 0.5);
+        }
         const float scale = 1.0f / 8388608.0f;
         /* The read cursor is contiguous, and the device delivers a few frames per second more than CoreAudio's cycles
          * take, so the read margin creeps up (measured: about 4 frames per second) until a jump. Hold the margin where
@@ -586,7 +605,7 @@ static OSStatus DoIO(AudioServerPlugInDriverRef d, AudioObjectID dev, AudioObjec
             } else if (iSettle < 128) {
                 iSettle++;
                 iEma += (m - iEma) / 16.0;
-                if (iSettle == 128) iBase = (double)(M3_IN_SAFETY_FOR(atomic_load(&gRate)) + 64u * M3_RATE_MULT(atomic_load(&gRate)));
+                if (iSettle == 128) iBase = (double)inTarget;
             } else if (frames >= 16 && frames <= 8192) {
                 iEma += (m - iEma) / 64.0;
                 iAcc += (iEma - iBase) * ((double)frames / 128.0) / 256.0;

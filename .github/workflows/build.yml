@@ -28,7 +28,7 @@ jobs:
       - name: Build (Intel, like make on the Mac)
         run: |
           make clean
-          MACOSX_DEPLOYMENT_TARGET=12.0 make daemon driver shmcheck demo ctl probe
+          MACOSX_DEPLOYMENT_TARGET=12.0 make daemon driver shmcheck demo ctl probe mixer
           file build/mbox3d build/Mbox3.driver/Contents/MacOS/Mbox3Driver
           codesign --verify --verbose build/Mbox3.driver
 

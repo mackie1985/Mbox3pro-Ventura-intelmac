@@ -16,28 +16,32 @@ TMPB=$(mktemp -d)
 trap 'rm -rf "$TMPB"' EXIT
 for A in x86_64 arm64; do
     make clean
-    make CC="cc -arch $A -mmacosx-version-min=$MINVER" daemon driver
+    make CC="cc -arch $A -mmacosx-version-min=$MINVER" daemon driver mixer
     mkdir -p "$TMPB/$A"
+    cp build/Mbox3Mixer.app/Contents/MacOS/Mbox3Mixer "$TMPB/$A/Mbox3Mixer"
     cp build/mbox3d "$TMPB/$A/mbox3d"
     cp build/Mbox3.driver/Contents/MacOS/Mbox3Driver "$TMPB/$A/Mbox3Driver"
 done
 make clean
-make CC="cc -arch x86_64 -mmacosx-version-min=$MINVER" daemon driver          # the bundle layout (Info.plist ...) from the Intel build
+make CC="cc -arch x86_64 -mmacosx-version-min=$MINVER" daemon driver mixer    # the bundle layout (Info.plist ...) from the Intel build
 lipo -create "$TMPB/x86_64/mbox3d" "$TMPB/arm64/mbox3d" -output build/mbox3d
 lipo -create "$TMPB/x86_64/Mbox3Driver" "$TMPB/arm64/Mbox3Driver" -output build/Mbox3.driver/Contents/MacOS/Mbox3Driver
 codesign --force --sign - build/Mbox3.driver     # arm64 code must be signed (ad hoc is enough)
 codesign --force --sign - build/mbox3d
+lipo -create "$TMPB/x86_64/Mbox3Mixer" "$TMPB/arm64/Mbox3Mixer" -output build/Mbox3Mixer.app/Contents/MacOS/Mbox3Mixer
+codesign --force --sign - build/Mbox3Mixer.app
 
 STAGE=build/pkgroot
 RES=build/pkgres
 rm -rf "$STAGE" "$RES"
 mkdir -p "$STAGE/usr/local/libexec" "$STAGE/usr/local/share/mbox3pro/ui" "$STAGE/Library/LaunchDaemons" \
-         "$STAGE/Library/Audio/Plug-Ins/HAL" "$RES"
+         "$STAGE/Library/Audio/Plug-Ins/HAL" "$STAGE/Applications" "$RES"
 install -m 755 build/mbox3d "$STAGE/usr/local/libexec/mbox3d"
 install -m 644 ui/index.html "$STAGE/usr/local/share/mbox3pro/ui/index.html"
 install -m 755 scripts/uninstall.sh "$STAGE/usr/local/share/mbox3pro/uninstall.sh"
 install -m 644 scripts/com.mbox3pro.driver.daemon.plist "$STAGE/Library/LaunchDaemons/com.mbox3pro.driver.daemon.plist"
 ditto build/Mbox3.driver "$STAGE/Library/Audio/Plug-Ins/HAL/Mbox3.driver"
+ditto build/Mbox3Mixer.app "$STAGE/Applications/Mbox3Mixer.app"
 xattr -cr "$STAGE" 2>/dev/null || true
 find "$STAGE" -name '*.dSYM' -prune -exec rm -rf {} +      # debug symbols from -g: not needed on the user's Mac
 

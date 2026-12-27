@@ -105,6 +105,7 @@ int main(int argc, char **argv)
             { uint64_t b = atomic_load(&h->tl_nsf_bits); double v; memcpy(&v, &b, 8);
               if (atomic_load(&h->tl_valid)) printf("      timeline: %.3f ns/frame = %.2f Hz (host clock vs device: %+.3f %%)\n", v, 1e9 / v, (1e9 / (double)(h->cur_rate ? h->cur_rate : 44100) / v - 1) * 100); }
             printf("      longest pause: library IO thread %.1f ms, daemon pump loop %.1f ms (since streaming started)\n", atomic_load(&h->max_gap_us) / 1000.0, atomic_load(&h->max_pump_gap_us) / 1000.0);
+            printf("      reported output latency %u frames, output lead extra %u frames\n", (unsigned)atomic_load(&h->out_latency), (unsigned)atomic_load(&h->out_lead_extra));
             unsigned cyc = atomic_load(&h->io_cycles);
             printf("      output: off-cursor cycles %u (largest %d fr, mean %.1f fr, >128 fr: %u), real jumps %u (largest %d fr); input jumps %u\n",
                    atomic_load(&h->io_wobble), atomic_load(&h->io_wobble_max),
