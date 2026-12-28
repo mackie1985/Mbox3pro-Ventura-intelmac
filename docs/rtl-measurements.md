@@ -29,6 +29,25 @@ What the rows show:
 
 For comparison, Avid's own driver on Windows 7 (third-party test, DESIGN §36): 225 samples at buffer 64, 356 at 128.
 
+## Kernel version (v0.5.0, Intel)
+
+Same machine and cable, RTL Utility alone, December 2026. Output / input sample offsets 48 / 64 frames (at 44.1 kHz, the same time at
+other rates). "Reported" is what the kext tells CoreAudio.
+
+| Build | Rate | Buffer | Measured RTL | Reported | Notes |
+|---|---|---|---|---|---|
+| kext 0.6.0d3 | 44.1 kHz | 128 | 522, 522, 522, 522 | 568 | offsets 88 / 96 |
+| kext 0.6.0d4 | 44.1 kHz | 128 | 447 | 450 | offsets 48 / 64 from here on |
+| kext 0.6.0d4 | 44.1 kHz | 64 | 319; 319, 319 after 69 minutes | 322 | no late packets in the 69 minutes |
+| kext 0.7.0d4 | 44.1 kHz | 64 | 322 | 322 (0.7.0d5) | input place centred on 256 packets |
+| kext 0.7.0d4 | 48 kHz | 64 | 336 | 336 (0.7.0d5) | |
+| kext 0.7.0d4 | 88.2 kHz | 64 | 469 | 469 (0.7.0d5) | |
+| kext 0.7.0d4 | 96 kHz | 64 | 499, 499; 501, 501 after an engine restart | 500 (0.7.0d5) | |
+
+Before 0.7.0d4 the input place was set from one packet, so it could differ by up to two packets between sessions (96 kHz once
+measured 598 instead of about 500). Since 0.7.0d4 the same value comes back after every restart. v0.5.0's kext is 0.7.0d6 with the
+devices renamed and the version set to 0.5.0.
+
 ## Adding a measurement
 
 Please open an issue with one row in this format, plus:

@@ -19,6 +19,9 @@ if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
     rm -rf /Library/Extensions/Mbox3FW.kext   # Intel only: an Apple silicon Mac keeps the normal path
 fi
 if [ -d /Library/Extensions/Mbox3FW.kext ]; then
+    # Intel: the kernel version is the default; an "engine 0" or "engine 1" line already there is kept
+    CONF=/var/db/mbox3d.conf
+    grep -q '^engine ' "$CONF" 2>/dev/null || echo "engine 1" >> "$CONF"
     chown -R root:wheel /Library/Extensions/Mbox3FW.kext /usr/local/bin/mbox3-engine 2>/dev/null
     chmod -R go-w /Library/Extensions/Mbox3FW.kext
     kmutil unload -b com.mbox3pro.driver.Mbox3FW 2>/dev/null || true

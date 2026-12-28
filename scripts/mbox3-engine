@@ -19,7 +19,7 @@ LOG=/var/log/mbox3d.log
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 
 status() {
-  if grep -q '^engine 1' "$CONF" 2>/dev/null; then echo "setting: kernel engine (engine 1 in $CONF)"; else echo "setting: normal path"; fi
+  if grep -q '^engine 1' "$CONF" 2>/dev/null; then echo "setting: kernel version (engine 1 in $CONF)"; else echo "setting: daemon version"; fi
   echo "--- kext"; sysctl -n debug.mbox3fw.report 2>/dev/null || echo "Mbox3FW is not loaded"
   echo "--- daemon log"; tail -n 10 "$LOG"
 }
@@ -38,7 +38,7 @@ on)
   echo "Pick \"Mbox 3 Pro\" in Audio MIDI Setup or your DAW."
   ;;
 off)
-  [ -f "$CONF" ] && sed -i '' '/^engine /d' "$CONF"
+  touch "$CONF"; sed -i '' '/^engine /d' "$CONF"; echo "engine 0" >> "$CONF"   # kept by later installs
   launchctl kickstart -k system/$LABEL
   sleep 6
   kmutil unload -b "$ID" 2>/dev/null && echo "kext unloaded"

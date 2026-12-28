@@ -48,7 +48,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.7.0d6 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.5.0 (kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 

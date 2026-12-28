@@ -1,7 +1,8 @@
 # Mbox3pro-Ventura-intelmac
 
-An unofficial macOS driver for the **Avid Mbox 3 Pro** (FireWire, TCAT DICE), written for macOS 13 Ventura on Intel,
-where Apple removed its FireWire audio support.
+An unofficial macOS driver for the **Avid Mbox 3 Pro** (FireWire, TCAT DICE) for macOS 12 to 15, where Apple removed its FireWire
+audio support. Tested on macOS 13 Ventura on an Intel Mac. Since v0.5.0, Intel Macs run a **kernel version** with less than half
+the latency (see [Kernel version](#kernel-version-intel-macs)); Apple Silicon Macs run the daemon version.
 
 > **Apple Silicon (beta, untested).** Since v0.3.0-beta.1 the package is universal (Intel + Apple Silicon). The Intel part is the tested one
 > (MacBook Air 2017). The Apple Silicon part builds the same code for arm64 but **has never been run on an Apple Silicon Mac**: it may not
@@ -24,13 +25,11 @@ as an app (**Mbox3Mixer** in the Applications folder) or in a browser.
 - Clock-locked full duplex streaming, tested with Pro Tools and with system audio / a browser.
 - Small buffers: 64, 128 and 256 frames were tested without distortion in Pro Tools; 512 frames is the default of
   system audio. See [DESIGN.md](DESIGN.md) section 27 for how the 128-frame problem was solved.
-- Low latency by default (v0.4.1): the measured round trip is about **1050 to 1070 samples (about 24 ms) at 44.1 kHz with a
-  128-frame buffer** (RTL Utility, on the test machine), down from about 1280 in v0.4.0. Pro Tools records at a 64-frame buffer
-  without dropouts on the same machine. Measured at 44.1 kHz only.
-  - This is still about three times Avid's own driver. A third-party test of Avid's driver (Windows 7, 44.1 kHz) measured 225 samples
-    (5.1 ms) at a 64-frame buffer and 356 samples (8.1 ms) at 128. This is probably close to the limit of the current design, where a
-    user-space daemon drives the FireWire stream; going much lower would need a different approach. Measurements so far:
-    [docs/rtl-measurements.md](docs/rtl-measurements.md).
+- Low latency. Kernel version (v0.5.0, Intel): round trip **322 samples (7.3 ms) at 44.1 kHz with a 64-frame buffer**, about 450
+  (10 ms) at 128; 336 at 48 kHz, 469 at 88.2 kHz and about 500 at 96 kHz (buffer 64). The daemon version (v0.4.1, and Apple Silicon)
+  measures about **1050 to 1070 samples (about 24 ms) at 44.1 kHz with a 128-frame buffer**. RTL Utility, on the test machine.
+  - For comparison, a third-party test of Avid's own driver (Windows 7, 44.1 kHz) measured 225 samples (5.1 ms) at a 64-frame
+    buffer and 356 samples (8.1 ms) at 128. Measurements so far: [docs/rtl-measurements.md](docs/rtl-measurements.md).
   - The margins can be changed in `/var/db/mbox3d.conf`, see [Latency settings](#latency-settings).
   - The control panel only sends settings; no audio goes through it, so opening, closing or replacing it does not change the latency.
 - A control panel, in the **Mbox3Mixer** app or at `http://127.0.0.1:47310/` in a browser:
@@ -56,8 +55,9 @@ as an app (**Mbox3Mixer** in the Applications folder) or in a browser.
 
 ## Requirements
 
-- macOS 13 Ventura on Intel: tested. Apple Silicon (macOS 13 to 15): beta, untested. macOS 12 Monterey and older (Intel): the package is built for macOS 12 and later, but nothing
-  has been tried there; another driver (Apple's own, or Avid's) may hold the device first. The FireWire stack (IOFireWireFamily) is gone in macOS 26.
+- macOS 12 to 15 are expected to work; only macOS 13 Ventura on Intel has been tested. Apple Silicon (macOS 13 to 15): beta, untested.
+  On macOS 12 another driver (Apple's own, or Avid's) may hold the device first. The FireWire stack (IOFireWireFamily) is gone in macOS 26.
+- Kernel version (Intel only): System Integrity Protection's kext signing off, see [Kernel version](#kernel-version-intel-macs).
 - Xcode Command Line Tools (`xcode-select --install`) for `cc`, `make` and `codesign`.
 - A working FireWire connection to the Mbox 3 Pro (FireWire 400 port, or a Thunderbolt-to-FireWire adapter chain).
 
@@ -112,9 +112,27 @@ scripts/uninstall.sh
 Then power-cycle the interface to restore its standalone routing. Saved state files
 (`/var/db/mbox3d-last.state`, `/var/db/mbox3d.rate*`, `/var/db/mbox3d.conf`) are kept; delete them by hand if you want.
 
+## Kernel version (Intel Macs)
+
+Since v0.5.0 the package also installs `Mbox3FW.kext` (in `/Library/Extensions`) and the switch `/usr/local/bin/mbox3-engine`.
+On an Intel Mac the kernel version runs the FireWire stream in the kernel, as an IOAudioFamily driver, and is the device
+**Mbox 3 Pro**. The daemon still owns the device (clock, routing, mixer, control panel). The daemon version's device,
+**Mbox 3 Pro (daemon)**, is hidden while the kernel version runs.
+
+- **What it needs:** macOS must load a kext that is not signed by Apple's kext program, so System Integrity Protection's kext
+  signing has to be off (`csrutil enable --without kext` in the Recovery terminal). Lowering the security this way is your decision.
+  The first time, and after each update of the kext, allow it in System Settings > Privacy & Security and restart the Mac.
+- **Falling back:** if the kernel version cannot start, the daemon version runs instead, decided at startup only: when the kext
+  cannot be loaded (kext signing on, not allowed yet, Apple Silicon), when the kernel version fails three times before it has run
+  once, or when the Mac went down within a minute of starting it the last time. It never switches while it is in use.
+- **Switching by hand:** `sudo mbox3-engine on` / `sudo mbox3-engine off` (kept across updates), `sudo mbox3-engine status`.
+- **If the Mac panics with it:** start in safe mode (hold Shift), which does not load the kext, and run `sudo mbox3-engine off`.
+- Design and measurements: [kext/STAGES.md](kext/STAGES.md).
+
 ## Using it
 
-Choose **Mbox 3 Pro** as the output / input device in System Settings or in your DAW. Logs are in `/var/log/mbox3d.log`.
+Choose **Mbox 3 Pro** (or **Mbox 3 Pro (daemon)** when the daemon version runs) as the output / input device in System Settings or
+in your DAW. Logs are in `/var/log/mbox3d.log`.
 
 ![The control panel: mixer, meters and reverb settings](docs/control-panel.png)
 

@@ -569,6 +569,23 @@ static void kext_prepare(void)
         return;
     }
     if (kext_loaded()) return;
+    {   /* the kext is not signed for kernel use: with SIP's kext signing on, macOS never loads it, so do not wait */
+        FILE *p = popen("/usr/bin/csrutil status 2>/dev/null", "r");
+        char line[256];
+        int signing_on = 0;
+        if (p) {
+            while (fgets(line, sizeof line, p))
+                if (strstr(line, "status: enabled.") || strstr(line, "Kext Signing: enabled")) signing_on = 1;
+            pclose(p);
+        }
+        if (signing_on) {
+            fprintf(stderr, "mbox3d: kernel engine: System Integrity Protection's kext signing is on, so macOS will not load "
+                            "Mbox3FW.kext (it is not signed by Apple's kext program); using the normal path "
+                            "(see \"Kernel version\" in the README)\n");
+            g_engine = 0;
+            return;
+        }
+    }
     if (access(KEXT_PATH, R_OK) != 0) {
         fprintf(stderr, "mbox3d: kernel engine: %s is not installed; using the normal path\n", KEXT_PATH);
         g_engine = 0;
