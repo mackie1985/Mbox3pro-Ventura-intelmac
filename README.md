@@ -9,7 +9,8 @@ the latency (see [Kernel version](#kernel-version-intel-macs)); Apple Silicon Ma
 > version, built for arm64, but it **has not been run on an Apple Silicon Mac yet**. Apple Silicon Macs have no FireWire port, so you need Thunderbolt adapters (Thunderbolt 3 to Thunderbolt 2, then Thunderbolt 2 to
 > FireWire), and the macOS you use must still have Apple's FireWire stack: **macOS 13 to 15**. On **macOS 26 (Tahoe)** Apple removed the FireWire
 > stack, so this driver cannot work there; use [ASFireWire](https://www.asfw.net/) (a separate, open-source project) instead.
-> **Testers are very welcome**, see [Testing on Apple Silicon](#testing-on-apple-silicon-beta).
+> **Testers are very welcome**: please report on the [Issues page](https://github.com/mackie1985/Mbox3pro-Ventura-intelmac/issues), also when it does not work. See
+> [Testing on Apple Silicon](#testing-on-apple-silicon-beta) for what to send.
 
 It makes the interface show up as a normal CoreAudio device and adds a control panel for the mixer, routing and reverb,
 as an app (**Mbox3Mixer** in the Applications folder) or in a browser.
@@ -240,7 +241,7 @@ it does not work**. Step by step, stopping at the first step that fails:
 
 1. Does macOS see the FireWire device? `system_profiler SPFireWireDataType` should list the Mbox 3 Pro. If it does not, the problem is below this driver (adapters, cables, macOS).
 2. After installing the package: `file /usr/local/libexec/mbox3d` should say `Mach-O universal binary with 2 architectures`, and `tail -n 40 /var/log/mbox3d.log` should show `streaming at 44100 Hz`.
-3. Is "Mbox 3 Pro" in System Settings > Sound? Does sound play, and does recording work?
+3. Is "Mbox 3 Pro (daemon)" in System Settings > Sound? Does sound play, and does recording work?
 4. After a few minutes of playback: `grep "rates over" /var/log/mbox3d.log | tail -n 3`.
 
 Please [open an issue](https://github.com/mackie1985/Mbox3pro-Ventura-intelmac/issues) with the Mac model, the macOS version, the adapters, `/var/log/mbox3d.log`
