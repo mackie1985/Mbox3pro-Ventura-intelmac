@@ -85,3 +85,5 @@ The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh r
   for one. 0.7.0d4 (package 0.5.0-kext.7) also centres the place on the average of 256 packets after each anchor,
   so it is the same in every session (a single packet can be up to a packet off, which is why sessions differed by
   up to two packets before).
+- 0.7.0d4 measured at buffer 64: 44.1 kHz 322, 48 kHz 336, 88.2 kHz 469, 96 kHz 499 / 501 (before and after a
+  restart of the engine). 0.7.0d5 (package 0.5.0-kext.8) reports from these: device part 82 / 86 / 117 / 129 frames.

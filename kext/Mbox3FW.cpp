@@ -48,7 +48,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.7.0d4 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.7.0d5 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -107,10 +107,10 @@ static int gInLatency = 41;           /* reported: AD converter (measured, split
 /* the four values above are frames at 44.1 kHz; other rates use the same time (scaled with the rate) */
 static UInt32 at_rate(int v) { return (UInt32)(((uint64_t)v * RATE + 22050) / 44100); }
 /* The device's own part of the round trip (SYT presentation, converters, cable) measured with RTL Utility per rate
- * (0.7.0d1, buffer 64): 44.1 kHz 82, 48 kHz 84, 88.2 kHz 121, 96 kHz 106 frames. The converters' delay is not the same
+ * (0.7.0d4, input place centred, buffer 64: 322 / 336 / 469 / 500): 44.1 kHz 82, 48 kHz 86, 88.2 kHz 117, 96 kHz 129 frames. The converters' delay is not the same
  * time at every rate, so the reported latencies come from this table, split evenly; the latency settings above move
  * it by their difference from the defaults (scaled with the rate). */
-static UInt32 dev_part(void) { return RATE == 96000 ? 106u : RATE == 88200 ? 121u : RATE == 48000 ? 84u : 82u; }
+static UInt32 dev_part(void) { return RATE == 96000 ? 129u : RATE == 88200 ? 117u : RATE == 48000 ? 86u : 82u; }
 static UInt32 lat_at_rate(int v, int def, UInt32 half)
 {
     int64_t d = ((int64_t)(v - def) * (int64_t)RATE) / 44100;
