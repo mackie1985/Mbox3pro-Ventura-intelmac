@@ -48,7 +48,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.7.0d1 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.7.0d2 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -106,6 +106,19 @@ static int gOutLatency = 41;          /* reported: SYT presentation offset + DA 
 static int gInLatency = 41;           /* reported: AD converter (measured, split evenly) */
 /* the four values above are frames at 44.1 kHz; other rates use the same time (scaled with the rate) */
 static UInt32 at_rate(int v) { return (UInt32)(((uint64_t)v * RATE + 22050) / 44100); }
+/* The device's own part of the round trip (SYT presentation, converters, cable) measured with RTL Utility per rate
+ * (0.7.0d1, buffer 64): 44.1 kHz 82, 48 kHz 84, 88.2 kHz 121, 96 kHz 106 frames. The converters' delay is not the same
+ * time at every rate, so the reported latencies come from this table, split evenly; the latency settings above move
+ * it by their difference from the defaults (scaled with the rate). */
+static UInt32 dev_part(void) { return RATE == 96000 ? 106u : RATE == 88200 ? 121u : RATE == 48000 ? 84u : 82u; }
+static UInt32 lat_at_rate(int v, int def, UInt32 half)
+{
+    int64_t d = ((int64_t)(v - def) * (int64_t)RATE) / 44100;
+    int64_t x = (int64_t)half + d;
+    return x < 0 ? 0u : (UInt32)x;
+}
+static UInt32 out_latency_now(void) { return lat_at_rate(gOutLatency, 41, dev_part() / 2); }
+static UInt32 in_latency_now(void) { return lat_at_rate(gInLatency, 41, dev_part() - dev_part() / 2); }
 static volatile uint32_t gReqRate;    /* the rate CoreAudio last asked for (0 = none); the daemon follows it */
 
 /* ------------------------------------------------------------------ state */
@@ -417,8 +430,8 @@ bool com_mbox3pro_Engine::initHardware(IOService *provider)
     setDescription("Mbox 3 Pro (kernel)");
     setOutputSampleOffset(at_rate(gOutOffset));
     setInputSampleOffset(at_rate(gInOffset));
-    setOutputSampleLatency(at_rate(gOutLatency));
-    setInputSampleLatency(at_rate(gInLatency));
+    setOutputSampleLatency(out_latency_now());
+    setInputSampleLatency(in_latency_now());
     setClockIsStable(true);
     setRunEraseHead(true);
 
@@ -843,7 +856,7 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
                   gOutOffset, gInOffset, gOutLatency, gInLatency);
     n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "rate %u Hz (CoreAudio asked for %u); reported to CoreAudio: round trip = 2 x buffer + %u frames (applies when the audio device is next created)\n",
                   (unsigned)RATE, (unsigned)gReqRate,
-                  (unsigned)(at_rate(gOutOffset) + at_rate(gInOffset) + at_rate(gOutLatency) + at_rate(gInLatency)));
+                  (unsigned)(at_rate(gOutOffset) + at_rate(gInOffset) + out_latency_now() + in_latency_now()));
     if (!e) {
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "engine: stopped (the daemon starts it with \"engine 1\" in /var/db/mbox3d.conf)\n");
     } else {

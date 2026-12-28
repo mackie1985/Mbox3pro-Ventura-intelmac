@@ -65,3 +65,6 @@ stays silent (nothing sets up routing).
   another one, the kext records it (sysctl debug.mbox3fw.req_rate) and the daemon restarts the device and the engine
   at that rate, so "Mbox 3 Pro (kernel)" goes away for a moment and comes back at the new rate. The offsets and
   latencies are kept as time (frames at 44.1 kHz, scaled with the rate).
+- 0.7.0d1 measured at buffer 64: 48 kHz 334, 88.2 kHz 473, 96 kHz 477 (about 7.0, 5.4 and 5.0 ms). The device's own
+  part is not the same time at every rate (82 / 84 / 121 / 106 frames), so 0.7.0d2 reports the latencies from that
+  table: reported = measured at all four rates (322 vs 319 at 44.1 kHz).
