@@ -135,6 +135,19 @@ static void Connect(void)
     xpc_connection_cancel(c);
 }
 
+/* exp/kext: while the daemon runs the kernel engine, the kext publishes "Mbox 3 Pro (kernel)" and this device would only
+ * be silent, so the plug-in lists no device then. A daemon that is gone (no heartbeat) shows the device again. */
+static _Atomic int gHidden;
+static void SetHidden(int hide)
+{
+    if (atomic_exchange(&gHidden, hide) == hide || !gHost) return;
+    AudioObjectPropertyAddress a[2] = {
+        { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+    };
+    gHost->PropertiesChanged(gHost, kPlugInID, 2, a);
+}
+
 static void *ConnectThread(void *arg)
 {
     (void)arg;
@@ -147,6 +160,8 @@ static void *ConnectThread(void *arg)
             ok = NsNow() - gLastBeatNs < 3000000000ull;
         }
         if (!ok) Connect();
+        h = gShm;
+        SetHidden(ok && h && atomic_load(&h->hide_device) ? 1 : 0);
         sleep(1);
     }
     return NULL;
@@ -224,10 +239,10 @@ static OSStatus Prop(AudioObjectID obj, const AudioObjectPropertyAddress *a,
         case kAudioObjectPropertyOwner: RET_VAL(AudioObjectID, kAudioObjectUnknown);
         case kAudioObjectPropertyManufacturer: RET_STR(kManufacturer);
         case kAudioObjectPropertyOwnedObjects:
-        case kAudioPlugInPropertyDeviceList: { AudioObjectID l[1] = { kDeviceID }; RET_LIST(l, 1); }
+        case kAudioPlugInPropertyDeviceList: { AudioObjectID l[1] = { kDeviceID }; RET_LIST(l, atomic_load(&gHidden) ? 0u : 1u); }
         case kAudioPlugInPropertyTranslateUIDToDevice: {
             AudioObjectID d = kAudioObjectUnknown;
-            if (q && qSize == sizeof(CFStringRef) && CFStringCompare(*(CFStringRef *)q,
+            if (!atomic_load(&gHidden) && q && qSize == sizeof(CFStringRef) && CFStringCompare(*(CFStringRef *)q,
                     CFSTR(kDeviceUID), 0) == kCFCompareEqualTo) d = kDeviceID;
             RET_VAL(AudioObjectID, d);
         }

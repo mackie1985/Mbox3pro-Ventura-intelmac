@@ -80,7 +80,8 @@ typedef struct {
     _Atomic uint32_t heartbeat;         /* incremented by the daemon every loop */
     _Atomic uint32_t state;             /* M3_STATE_* */
     _Atomic uint32_t seed;              /* changes whenever the timeline restarts */
-    uint32_t reserved0;
+    _Atomic uint32_t hide_device;       /* written by the daemon: 1 while Mbox3FW.kext does the audio (exp/kext kernel
+                                           engine); the plug-in then lists no device, so only "Mbox 3 Pro (kernel)" shows */
     _Atomic uint64_t cap_w;             /* frames captured since the stream started */
     _Atomic uint64_t play_pos;          /* next playback frame index the daemon takes */
     _Atomic uint64_t base_ns;           /* ns (mach_absolute_time base) of capture frame 0 */

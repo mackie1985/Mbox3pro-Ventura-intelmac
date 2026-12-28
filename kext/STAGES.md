@@ -87,3 +87,6 @@ The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh r
   up to two packets before).
 - 0.7.0d4 measured at buffer 64: 44.1 kHz 322, 48 kHz 336, 88.2 kHz 469, 96 kHz 499 / 501 (before and after a
   restart of the engine). 0.7.0d5 (package 0.5.0-kext.8) reports from these: device part 82 / 86 / 117 / 129 frames.
+- Package 0.5.0-kext.9: while the kernel engine runs, the daemon sets hide_device in the shared memory and the
+  plug-in lists no device, so only "Mbox 3 Pro (kernel)" shows; with the normal path (or no daemon) "Mbox 3 Pro" is
+  back. The kext is unchanged (0.7.0d5).

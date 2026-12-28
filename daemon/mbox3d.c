@@ -550,6 +550,8 @@ static void *pump_thread(void *arg)
 {
     (void)arg;
     if (g_engine) kext_prepare();
+    /* the plug-in's "Mbox 3 Pro" is silent while the kext does the audio: have the plug-in hide it */
+    atomic_store(&g_shm->hide_device, g_engine ? 1u : 0u);
     mbox3_make_thread_realtime(1000);   /* the pump must not stall: a stall is an underrun */
     int waiting = 0;   /* logged once per absence, not every 2 s */
     int lock_failed = 0;
