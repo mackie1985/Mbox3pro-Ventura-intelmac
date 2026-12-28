@@ -48,7 +48,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.7.0d3 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.7.0d4 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -163,6 +163,8 @@ struct EngineState {
     uint32_t rxLastDbc;
     int rxHaveDbc;
     unsigned rxOffCount;              /* consecutive packets whose place disagrees with their arrival cycle */
+    unsigned rxCalN;                  /* packets averaged since the place was last set (up to 256) */
+    int64_t rxCalSum;
     volatile uint64_t rxRetime;       /* times the input place was set again from the arrival cycle */
     volatile int64_t rxOffMax;        /* largest disagreement seen, frames */
 
@@ -376,6 +378,7 @@ static void rx_callback(void *refcon)
                 e->inPos = frame_at_cycle(e, abs);
                 IOSimpleLockUnlock(gTlLock);
                 e->rxAnchored = 1;
+                e->rxCalN = 0; e->rxCalSum = 0;
                 e->rxHaveDbc = 0;
             }
             if (e->rxAnchored) {
@@ -395,11 +398,24 @@ static void rx_callback(void *refcon)
                     IOSimpleLockUnlock(gTlLock);
                     int64_t off = (int64_t)e->inPos - (int64_t)expect;
                     int64_t a = off < 0 ? -off : off;
-                    if (a > e->rxOffMax) e->rxOffMax = a;
-                    if (a > 2 * (int64_t)BPP) {
-                        if (++e->rxOffCount >= 16) { e->inPos = expect; e->rxRetime++; e->rxOffCount = 0; }
+                    if (e->rxCalN < 256) {
+                        /* the device's packets and ours fall in different cycles, so a single packet can be up to a
+                         * packet off; centre the place on the average of 256 packets, the same in every session */
+                        e->rxCalSum += off;
+                        if (++e->rxCalN == 256) {
+                            int64_t m = e->rxCalSum >= 0 ? (e->rxCalSum + 128) / 256 : -((-e->rxCalSum + 128) / 256);
+                            e->inPos -= m;
+                        }
                     } else {
-                        e->rxOffCount = 0;
+                        if (a > e->rxOffMax) e->rxOffMax = a;
+                        if (a > 2 * (int64_t)BPP) {
+                            if (++e->rxOffCount >= 16) {
+                                e->inPos = expect; e->rxRetime++; e->rxOffCount = 0;
+                                e->rxCalN = 0; e->rxCalSum = 0;   /* and centre it again */
+                            }
+                        } else {
+                            e->rxOffCount = 0;
+                        }
                     }
                 }
                 int32_t *in = gInBuf;

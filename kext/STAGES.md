@@ -81,3 +81,7 @@ The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh r
   the device's data block counter; it would make the round trip about 1 ms longer for the session. 0.7.0d3 (package
   0.5.0-kext.6) checks every packet's place against its arrival cycle and sets it again after 16 packets in a row
   that disagree by more than two packets; the report shows the largest difference and how often it was set again.
+- Measured on that session: 598 at 96 kHz / buffer 64 instead of 477, so the input place moves the round trip one
+  for one. 0.7.0d4 (package 0.5.0-kext.7) also centres the place on the average of 256 packets after each anchor,
+  so it is the same in every session (a single packet can be up to a packet off, which is why sessions differed by
+  up to two packets before).
