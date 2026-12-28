@@ -2,11 +2,11 @@
 
 An unofficial macOS driver for the **Avid Mbox 3 Pro** (FireWire, TCAT DICE) for macOS 12 to 15, where Apple removed its FireWire
 audio support. Tested on macOS 13 Ventura on an Intel Mac. Since v0.5.0, Intel Macs run a **kernel version** with less than half
-the latency (see [Kernel version](#kernel-version-intel-macs)); Apple Silicon Macs run the daemon version.
+the latency (see [Kernel version](#kernel-version-intel-macs)); Apple Silicon Macs are expected to work with the daemon version.
 
-> **Apple Silicon (beta, untested).** Since v0.3.0-beta.1 the package is universal (Intel + Apple Silicon). The Intel part is the tested one
-> (MacBook Air 2017). The Apple Silicon part builds the same code for arm64 but **has never been run on an Apple Silicon Mac**: it may not
-> work at all. Apple Silicon Macs have no FireWire port, so you need Thunderbolt adapters (Thunderbolt 3 to Thunderbolt 2, then Thunderbolt 2 to
+> **Apple Silicon (expected to work, untested).** Since v0.3.0-beta.1 the package is universal (Intel + Apple Silicon). The Intel part is the
+> tested one (MacBook Air 2017). On Apple Silicon the daemon version is expected to work: it is the same code as the tested Intel daemon
+> version, built for arm64, but it **has not been run on an Apple Silicon Mac yet**. Apple Silicon Macs have no FireWire port, so you need Thunderbolt adapters (Thunderbolt 3 to Thunderbolt 2, then Thunderbolt 2 to
 > FireWire), and the macOS you use must still have Apple's FireWire stack: **macOS 13 to 15**. On **macOS 26 (Tahoe)** Apple removed the FireWire
 > stack, so this driver cannot work there; use [ASFireWire](https://www.asfw.net/) (a separate, open-source project) instead.
 > **Testers are very welcome**, see [Testing on Apple Silicon](#testing-on-apple-silicon-beta).
@@ -55,7 +55,7 @@ as an app (**Mbox3Mixer** in the Applications folder) or in a browser.
 
 ## Requirements
 
-- macOS 12 to 15 are expected to work; only macOS 13 Ventura on Intel has been tested. Apple Silicon (macOS 13 to 15): beta, untested.
+- macOS 12 to 15 are expected to work; only macOS 13 Ventura on Intel has been tested. Apple Silicon (macOS 13 to 15): expected to work with the daemon version, untested.
   On macOS 12 another driver (Apple's own, or Avid's) may hold the device first. The FireWire stack (IOFireWireFamily) is gone in macOS 26.
 - Kernel version (Intel only): System Integrity Protection's kext signing off, see [Kernel version](#kernel-version-intel-macs).
 - Xcode Command Line Tools (`xcode-select --install`) for `cc`, `make` and `codesign`.
