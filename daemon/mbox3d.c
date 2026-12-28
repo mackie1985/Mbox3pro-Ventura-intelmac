@@ -8,6 +8,8 @@
  */
 #include <sys/sysctl.h>
 #include <pwd.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include "mbox3.h"
 #include "ctlserver.h"
 #include "../driver/proto.h"
@@ -502,9 +504,52 @@ static void run_kernel_session(mbox3 *m)
     }
 }
 
+/* exp/kext: the kext has no personalities, so nothing loads it at boot; in kernel engine mode the daemon loads it.
+ * A kext build the Mac has not approved yet (or one that fails to load) means the normal path for this run of the
+ * daemon, so there is sound either way; the log says what to do. */
+#define KEXT_PATH "/Library/Extensions/Mbox3FW.kext"
+extern char **environ;
+static int kext_loaded(void)
+{
+    int v = 0;
+    size_t len = sizeof v;
+    return sysctlbyname("debug.mbox3fw.engine", &v, &len, NULL, 0) == 0;
+}
+static int kext_load_once(void)
+{
+    char *argv[] = { "/usr/bin/kmutil", "load", "-p", KEXT_PATH, NULL };
+    pid_t pid;
+    if (posix_spawn(&pid, argv[0], NULL, NULL, argv, environ) != 0) return -1;
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) return -1;
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+}
+static void kext_prepare(void)
+{
+    if (kext_loaded()) return;
+    if (access(KEXT_PATH, R_OK) != 0) {
+        fprintf(stderr, "mbox3d: kernel engine: %s is not installed; using the normal path\n", KEXT_PATH);
+        g_engine = 0;
+        return;
+    }
+    /* at boot the kext loader may not be ready yet: try for about 30 s */
+    for (int i = 0; i < 6 && !g_quit; i++) {
+        if (kext_load_once() == 0 && kext_loaded()) {
+            fprintf(stderr, "mbox3d: kernel engine: loaded %s\n", KEXT_PATH);
+            return;
+        }
+        sleep_ms(5000);
+    }
+    fprintf(stderr, "mbox3d: kernel engine: could not load %s; using the normal path for now. A new build has to be "
+                    "allowed once in System Settings > Privacy & Security, then the Mac restarted "
+                    "(kmutil's message is in this log just above)\n", KEXT_PATH);
+    g_engine = 0;
+}
+
 static void *pump_thread(void *arg)
 {
     (void)arg;
+    if (g_engine) kext_prepare();
     mbox3_make_thread_realtime(1000);   /* the pump must not stall: a stall is an underrun */
     int waiting = 0;   /* logged once per absence, not every 2 s */
     int lock_failed = 0;

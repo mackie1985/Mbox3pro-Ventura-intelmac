@@ -68,3 +68,11 @@ stays silent (nothing sets up routing).
 - 0.7.0d1 measured at buffer 64: 48 kHz 334, 88.2 kHz 473, 96 kHz 477 (about 7.0, 5.4 and 5.0 ms). The device's own
   part is not the same time at every rate (82 / 84 / 121 / 106 frames), so 0.7.0d2 reports the latencies from that
   table: reported = measured at all four rates (322 vs 319 at 44.1 kHz).
+
+### Stage 4: the installer (branch only, not published)
+
+The exp/kext package (0.5.0-kext.5 and later) installs Mbox3FW.kext in /Library/Extensions and the switch
+/usr/local/bin/mbox3-engine (on / off / status / tune). In kernel engine mode the daemon loads the kext itself (the
+kext has no personalities, so nothing else loads it at boot) and tries for about 30 s; when it cannot (a new build not
+yet allowed in Privacy & Security, or no kext installed), it uses the normal path for that run and says so in the log.
+The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh removes the kext and the switch too.

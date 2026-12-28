@@ -30,6 +30,9 @@ codesign --force --sign - build/Mbox3.driver     # arm64 code must be signed (ad
 codesign --force --sign - build/mbox3d
 lipo -create "$TMPB/x86_64/Mbox3Mixer" "$TMPB/arm64/Mbox3Mixer" -output build/Mbox3Mixer.app/Contents/MacOS/Mbox3Mixer
 codesign --force --sign - build/Mbox3Mixer.app
+# exp/kext: the kernel engine (Intel only). Built after the last make clean, which would remove it.
+KEXT=0
+if [ -f kext/build.sh ]; then sh kext/build.sh; KEXT=1; fi
 
 STAGE=build/pkgroot
 RES=build/pkgres
@@ -42,6 +45,11 @@ install -m 755 scripts/uninstall.sh "$STAGE/usr/local/share/mbox3pro/uninstall.s
 install -m 644 scripts/com.mbox3pro.driver.daemon.plist "$STAGE/Library/LaunchDaemons/com.mbox3pro.driver.daemon.plist"
 ditto build/Mbox3.driver "$STAGE/Library/Audio/Plug-Ins/HAL/Mbox3.driver"
 ditto build/Mbox3Mixer.app "$STAGE/Applications/Mbox3Mixer.app"
+if [ $KEXT = 1 ]; then
+    mkdir -p "$STAGE/Library/Extensions" "$STAGE/usr/local/bin"
+    ditto build/kext/Mbox3FW.kext "$STAGE/Library/Extensions/Mbox3FW.kext"
+    install -m 755 scripts/mbox3-engine "$STAGE/usr/local/bin/mbox3-engine"
+fi
 xattr -cr "$STAGE" 2>/dev/null || true
 find "$STAGE" -name '*.dSYM' -prune -exec rm -rf {} +      # debug symbols from -g: not needed on the user's Mac
 

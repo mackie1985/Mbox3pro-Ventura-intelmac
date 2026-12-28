@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Mackie
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Switch between the normal path (v0.4.1) and the kernel engine (Mbox3FW.kext, branch exp/kext). Installed by the
+# exp/kext package as /usr/local/bin/mbox3-engine.
+#   sudo mbox3-engine on                      use the kernel engine ("Mbox 3 Pro (kernel)" in Audio MIDI Setup)
+#   sudo mbox3-engine off                     back to the normal path ("Mbox 3 Pro"); also the first thing after a panic
+#   sudo mbox3-engine status                  which path runs, the kext's statistics, the daemon's last lines
+#   sudo mbox3-engine tune OUT IN [OUTLAT INLAT]
+#                                             output / input sample offsets (and the reported latencies), frames at
+#                                             44.1 kHz; they last until the kext is unloaded or the Mac restarts
+# The daemon loads the kext itself in kernel engine mode. A new kext build has to be allowed once in System Settings >
+# Privacy & Security and the Mac restarted; until then the daemon uses the normal path.
+set -u
+ID=com.mbox3pro.driver.Mbox3FW
+LABEL=com.mbox3pro.driver.daemon
+CONF=/var/db/mbox3d.conf
+LOG=/var/log/mbox3d.log
+[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+
+status() {
+  if grep -q '^engine 1' "$CONF" 2>/dev/null; then echo "setting: kernel engine (engine 1 in $CONF)"; else echo "setting: normal path"; fi
+  echo "--- kext"; sysctl -n debug.mbox3fw.report 2>/dev/null || echo "Mbox3FW is not loaded"
+  echo "--- daemon log"; tail -n 10 "$LOG"
+}
+
+case "${1:-status}" in
+on)
+  touch "$CONF"; sed -i '' '/^engine /d' "$CONF"; echo "engine 1" >> "$CONF"
+  launchctl kickstart -k system/$LABEL
+  echo "switching to the kernel engine..."; sleep 12
+  status
+  echo
+  echo "Pick \"Mbox 3 Pro (kernel)\" in Audio MIDI Setup or your DAW."
+  ;;
+off)
+  [ -f "$CONF" ] && sed -i '' '/^engine /d' "$CONF"
+  launchctl kickstart -k system/$LABEL
+  sleep 6
+  kmutil unload -b "$ID" 2>/dev/null && echo "kext unloaded"
+  echo "normal path (\"Mbox 3 Pro\")"; tail -n 5 "$LOG"
+  ;;
+status|report)
+  status
+  ;;
+tune)
+  [ $# -ge 3 ] || { echo "usage: sudo mbox3-engine tune OUT IN [OUTLAT INLAT]   (defaults: 48 64 41 41, frames at 44.1 kHz)"; exit 1; }
+  sysctl -n debug.mbox3fw.report >/dev/null 2>&1 || { echo "Mbox3FW is not loaded: run 'sudo mbox3-engine on' first"; exit 1; }
+  sysctl -w debug.mbox3fw.out_offset="$2" debug.mbox3fw.in_offset="$3" || exit 1
+  if [ $# -ge 5 ]; then sysctl -w debug.mbox3fw.out_latency="$4" debug.mbox3fw.in_latency="$5" || exit 1; fi
+  launchctl kickstart -k system/$LABEL     # the audio device is created again with the new values
+  sleep 10
+  status
+  ;;
+*)
+  sed -n '5,13p' "$0"; exit 1 ;;
+esac
