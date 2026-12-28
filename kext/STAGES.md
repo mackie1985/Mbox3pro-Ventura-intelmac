@@ -76,3 +76,8 @@ The exp/kext package (0.5.0-kext.5 and later) installs Mbox3FW.kext in /Library/
 kext has no personalities, so nothing else loads it at boot) and tries for about 30 s; when it cannot (a new build not
 yet allowed in Privacy & Security, or no kext installed), it uses the normal path for that run and says so in the log.
 The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh removes the kext and the switch too.
+- 0.5.0-kext.5 after a restart: the daemon loaded 0.7.0d2 by itself, the engine came up at 96 kHz (CoreAudio's last
+  rate). That session's input place was 96 frames ahead of the send position (usually -16 to +8), probably a jump of
+  the device's data block counter; it would make the round trip about 1 ms longer for the session. 0.7.0d3 (package
+  0.5.0-kext.6) checks every packet's place against its arrival cycle and sets it again after 16 packets in a row
+  that disagree by more than two packets; the report shows the largest difference and how often it was set again.

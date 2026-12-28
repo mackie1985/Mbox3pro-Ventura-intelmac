@@ -48,7 +48,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.7.0d2 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.7.0d3 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -162,6 +162,9 @@ struct EngineState {
     uint64_t inPos;                   /* engine frame index of the next received frame */
     uint32_t rxLastDbc;
     int rxHaveDbc;
+    unsigned rxOffCount;              /* consecutive packets whose place disagrees with their arrival cycle */
+    volatile uint64_t rxRetime;       /* times the input place was set again from the arrival cycle */
+    volatile int64_t rxOffMax;        /* largest disagreement seen, frames */
 
     /* statistics */
     volatile uint64_t txSent, txLate, laps, rxPackets, rxData, rxFrames, rxDbcErr, rxReanchor;
@@ -384,6 +387,21 @@ static void rx_callback(void *refcon)
                 }
                 e->rxLastDbc = dbc;
                 e->rxHaveDbc = 1;
+                /* keep the place tied to the arrival cycle: the counter alone can drift (0.7.0d2 once started 96 frames
+                 * ahead at 96 kHz after a counter jump), which would move the round trip for the whole session */
+                if (e->rxAnchored && e->rxTs[i] != 0xffffffffu) {
+                    IOSimpleLockLock(gTlLock);
+                    uint64_t expect = frame_at_cycle(e, extend_raw(e->lastAbs, e->rxTs[i]));
+                    IOSimpleLockUnlock(gTlLock);
+                    int64_t off = (int64_t)e->inPos - (int64_t)expect;
+                    int64_t a = off < 0 ? -off : off;
+                    if (a > e->rxOffMax) e->rxOffMax = a;
+                    if (a > 2 * (int64_t)BPP) {
+                        if (++e->rxOffCount >= 16) { e->inPos = expect; e->rxRetime++; e->rxOffCount = 0; }
+                    } else {
+                        e->rxOffCount = 0;
+                    }
+                }
                 int32_t *in = gInBuf;
                 if (e->rxAnchored && in) {
                     for (unsigned blk = 0; blk < BPP; blk++) {
@@ -873,6 +891,8 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
                       (long long)(e->clipAheadMin == INT64_MAX ? 0 : e->clipAheadMin), (unsigned long long)e->convCalls);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input reads: %llu past the received frames, closest %lld frames behind them\n",
                       (unsigned long long)e->inLate, (long long)(e->inMarginMin == INT64_MAX ? 0 : e->inMarginMin));
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input place against the arrival cycle: largest difference %lld frames, set again %llu times\n",
+                      (long long)e->rxOffMax, (unsigned long long)e->rxRetime);
         UInt32 ct = 0;
         e->ctl->getCycleTime(ct);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input position minus send position: %lld frames; send position %llu (lap %llu)\n",
@@ -898,7 +918,7 @@ static int sysctl_reset SYSCTL_HANDLER_ARGS
     EngineState *e = gE;
     if (v && e) {
         e->txLate = 0; e->rxDbcErr = 0; e->clipLate = 0; e->clipAheadMin = INT64_MAX;
-        e->inLate = 0; e->inMarginMin = INT64_MAX;
+        e->inLate = 0; e->inMarginMin = INT64_MAX; e->rxOffMax = 0; e->rxRetime = 0;
         e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0;
     }
     return 0;
