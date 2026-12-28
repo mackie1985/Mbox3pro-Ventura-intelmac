@@ -48,7 +48,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.7.0d5 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.7.0d6 (stage 2: kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -461,7 +461,7 @@ bool com_mbox3pro_Engine::initHardware(IOService *provider)
     IOAudioSampleRate sr = { RATE, 0 };
     setSampleRate(&sr);
     setNumSampleFramesPerBuffer(NFRAMES);
-    setDescription("Mbox 3 Pro (kernel)");
+    setDescription("Mbox 3 Pro");
     setOutputSampleOffset(at_rate(gOutOffset));
     setInputSampleOffset(at_rate(gInOffset));
     setOutputSampleLatency(out_latency_now());
@@ -612,7 +612,7 @@ OSDefineMetaClassAndStructors(com_mbox3pro_Device, IOAudioDevice)
 bool com_mbox3pro_Device::initHardware(IOService *provider)
 {
     if (!IOAudioDevice::initHardware(provider)) return false;
-    setDeviceName("Mbox 3 Pro (kernel)");
+    setDeviceName("Mbox 3 Pro");
     setDeviceShortName("Mbox3K");
     setManufacturerName("Mbox3pro-Ventura-intelmac");
     setDeviceTransportType(kIOAudioDeviceTransportTypeFireWire);
@@ -780,7 +780,7 @@ static int device_create(void)
     if (!d->start(res)) { d->detach(res); d->release(); IOLog(LOGP "audio device did not start\n"); return EIO; }
     d->registerService();
     gDevice = d;
-    IOLog(LOGP "audio device \"Mbox 3 Pro (kernel)\" published\n");
+    IOLog(LOGP "audio device \"Mbox 3 Pro\" published\n");
     return 0;
 }
 

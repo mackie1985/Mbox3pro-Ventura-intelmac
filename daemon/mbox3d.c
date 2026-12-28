@@ -8,6 +8,9 @@
  */
 #include <sys/sysctl.h>
 #include <pwd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include "mbox3.h"
@@ -474,13 +477,41 @@ static void run_session(mbox3 *m)
 }
 
 /* exp/kext: the kext streams; the daemon only watches that frames keep arriving and serves the control panel */
-static void run_kernel_session(mbox3 *m)
+/* exp/kext: falling back to the normal path happens only at startup, never while the kernel engine has been used:
+ * a switch in the middle would replace the device under the DAW. Two cases:
+ *  - the engine has not run once since the daemon started and three starts in a row failed;
+ *  - the Mac went down within a minute of starting the engine (a marker file is left behind), so the next boot
+ *    uses the normal path rather than loading the kext again. */
+#define KEXT_MARK "/var/db/mbox3d.kext-starting"
+static int g_kernel_ran;      /* the kernel engine delivered frames since the daemon started */
+static int g_kernel_fails;    /* starts in a row that did not get there */
+static void kernel_fallback(const char *why)
+{
+    fprintf(stderr, "mbox3d: kernel engine: %s; using the normal path (\"Mbox 3 Pro (デーモン)\") until the daemon or the "
+                    "Mac is restarted (sudo mbox3-engine status shows the setting)\n", why);
+    g_engine = 0;
+    atomic_store(&g_shm->hide_device, 0u);
+    unlink(KEXT_MARK);
+}
+static int crashed_last_boot(void)
+{
+    struct stat sb;
+    if (stat(KEXT_MARK, &sb) != 0) return 0;
+    struct timeval bt = {0};
+    size_t len = sizeof bt;
+    if (sysctlbyname("kern.boottime", &bt, &len, NULL, 0) != 0) return 0;
+    return sb.st_mtime < bt.tv_sec;   /* left behind before this boot: the engine had not run a minute */
+}
+
+/* returns 1 if the session delivered frames */
+static int run_kernel_session(mbox3 *m)
 {
     m3_shm_header *h = g_shm;
-    uint64_t last_frames = 0, last_progress = uptime_ns(), last_log = last_progress;
+    uint64_t last_frames = 0, last_progress = uptime_ns(), last_log = last_progress, t0 = last_progress;
+    int got = 0;
     while (!g_quit) {
         atomic_fetch_add(&h->heartbeat, 1);
-        {   /* CoreAudio picked another rate for "Mbox 3 Pro (kernel)": restart the device and the engine at it */
+        {   /* CoreAudio picked another rate for the kext's "Mbox 3 Pro": restart the device and the engine at it */
             unsigned kr = kext_req_rate();
             if (M3_RATE_OK(kr) && kr != g_rate) {
                 fprintf(stderr, "mbox3d: kernel engine: sample rate change %u -> %u\n", g_rate, kr);
@@ -490,8 +521,11 @@ static void run_kernel_session(mbox3 *m)
         mbox3_stats st;
         mbox3_get_stats(m, &st);
         uint64_t t = uptime_ns();
-        if (st.capture_frames != last_frames) { last_frames = st.capture_frames; last_progress = t; }
-        else if (t - last_progress > 2000000000ull) {
+        if (st.capture_frames != last_frames) {
+            last_frames = st.capture_frames; last_progress = t;
+            if (!got) { got = 1; g_kernel_ran = 1; }
+            if (t - t0 >= 60000000000ull && access(KEXT_MARK, F_OK) == 0) unlink(KEXT_MARK);   /* a minute without a crash */
+        } else if (t - last_progress > 2000000000ull) {
             fprintf(stderr, "mbox3d: kernel engine: no frames from the device for 2 s, restarting\n");
             break;
         }
@@ -502,6 +536,7 @@ static void run_kernel_session(mbox3 *m)
         atomic_store(&h->clock_locked, (uint32_t)st.clock_locked);
         sleep_ms(100);
     }
+    return got;
 }
 
 /* exp/kext: the kext has no personalities, so nothing loads it at boot; in kernel engine mode the daemon loads it.
@@ -549,7 +584,10 @@ static void kext_prepare(void)
 static void *pump_thread(void *arg)
 {
     (void)arg;
+    if (g_engine && crashed_last_boot()) kernel_fallback("the Mac went down within a minute of starting the kernel engine last time");
     if (g_engine) kext_prepare();
+    if (g_engine) { int fd = open(KEXT_MARK, O_WRONLY | O_CREAT | O_TRUNC, 0644); if (fd >= 0) close(fd); }
+    else unlink(KEXT_MARK);
     /* the plug-in's "Mbox 3 Pro" is silent while the kext does the audio: have the plug-in hide it */
     atomic_store(&g_shm->hide_device, g_engine ? 1u : 0u);
     mbox3_make_thread_realtime(1000);   /* the pump must not stall: a stall is an underrun */
@@ -602,11 +640,12 @@ static void *pump_thread(void *arg)
             session_reset(g_shm);
         }
         rc = mbox3_start(m, &cfg);
+        int kernel_try = g_engine && !g_kernel_ran, kernel_ok = 0;
         if (rc == MBOX3_OK) {
             fprintf(stderr, "mbox3d: streaming at %u Hz\n", g_rate);
             atomic_store(&g_shm->cur_rate, g_rate);
             ctl_server_set_device(m, g_rate);
-            if (g_engine) run_kernel_session(m);
+            if (g_engine) kernel_ok = run_kernel_session(m);
             else run_session(m);
         } else {
             fprintf(stderr, "mbox3d: start failed: %s\n", mbox3_strerror(rc));
@@ -619,6 +658,10 @@ static void *pump_thread(void *arg)
         mbox3_stop(m);
         mbox3_close(m);
         atomic_store(&g_shm->state, M3_STATE_NO_DEVICE);
+        if (kernel_try && !g_quit) {
+            if (kernel_ok) g_kernel_fails = 0;
+            else if (++g_kernel_fails >= 3) kernel_fallback("it did not start three times in a row");
+        }
         {
             uint32_t rq = atomic_load(&g_shm->req_rate);
             if (g_engine) rq = kext_req_rate();
@@ -628,6 +671,7 @@ static void *pump_thread(void *arg)
             lock_failed = 0;
         }
     }
+    if (g_engine) unlink(KEXT_MARK);      /* a clean stop is no crash */
     return NULL;
 }
 
@@ -655,7 +699,7 @@ int main(void)
     load_conf();
     if (!g_ahead) g_ahead = g_direct ? M3_TX_AHEAD_SLOTS_DIRECT : M3_TX_AHEAD_SLOTS;
     scale_for_rate();
-    if (g_engine) fprintf(stderr, "mbox3d: kernel engine mode (experimental): Mbox3FW.kext does the audio as \"Mbox 3 Pro (kernel)\" (44.1 to 96 kHz, picked in Audio MIDI Setup)\n");
+    if (g_engine) fprintf(stderr, "mbox3d: kernel engine mode (experimental): Mbox3FW.kext does the audio as \"Mbox 3 Pro\" (44.1 to 96 kHz, picked in Audio MIDI Setup)\n");
     else if (g_direct) fprintf(stderr, "mbox3d: direct mode, send look-ahead %u slots, write slack %u frames\n", g_ahead, g_slack_base);
     else fprintf(stderr, "mbox3d: ring mode, prefill %u frames, queue %u frames, send look-ahead %u slots, write slack %u frames\n", g_prefill, g_queue, g_ahead, g_slack_base);
     fprintf(stderr, "mbox3d: starting timeline rate %.3f ns/frame\n", g_prior_nsf);
@@ -711,7 +755,7 @@ int main(void)
     pthread_create(&th, NULL, pump_thread, NULL);
 
     dispatch_source_t sig = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
-    dispatch_source_set_event_handler(sig, ^{ g_quit = 1; pthread_join(th, NULL); exit(0); });
+    dispatch_source_set_event_handler(sig, ^{ g_quit = 1; unlink(KEXT_MARK); pthread_join(th, NULL); exit(0); });   /* shutting down is no crash */
     dispatch_resume(sig);
     dispatch_main();
 }

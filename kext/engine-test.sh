@@ -43,7 +43,7 @@ tune)
   sleep 10
   report
   echo
-  echo "Pick \"Mbox 3 Pro (kernel)\" again if needed, measure, then run: sudo sh engine-test.sh report"
+  echo "Pick \"Mbox 3 Pro\" again if needed, measure, then run: sudo sh engine-test.sh report"
   exit 0 ;;
 esac
 
@@ -72,4 +72,4 @@ launchctl kickstart -k system/com.mbox3pro.driver.daemon
 sleep 10
 report
 echo
-echo "Now pick \"Mbox 3 Pro (kernel)\" in Audio MIDI Setup and play something (any of 44.1, 48, 88.2 or 96 kHz)."
+echo "Now pick \"Mbox 3 Pro\" in Audio MIDI Setup and play something (any of 44.1, 48, 88.2 or 96 kHz)."

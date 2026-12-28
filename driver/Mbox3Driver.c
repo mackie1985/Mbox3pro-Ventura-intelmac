@@ -31,7 +31,7 @@
 #define kZeroPeriod 2048u
 #define kDeviceUID  "Mbox3ProDevice_UID"
 #define kModelUID   "Mbox3ProModel_UID"
-#define kDeviceName "Mbox 3 Pro"
+#define kDeviceName "Mbox 3 Pro (デーモン)"   /* exp/kext: the kernel engine's device is the plain "Mbox 3 Pro" */
 #define kManufacturer "mbox3pro-driver"
 
 /* ------------------------------------------------------------ shared state */
@@ -135,7 +135,7 @@ static void Connect(void)
     xpc_connection_cancel(c);
 }
 
-/* exp/kext: while the daemon runs the kernel engine, the kext publishes "Mbox 3 Pro (kernel)" and this device would only
+/* exp/kext: while the daemon runs the kernel engine, the kext publishes "Mbox 3 Pro" and this device would only
  * be silent, so the plug-in lists no device then. A daemon that is gone (no heartbeat) shows the device again. */
 static _Atomic int gHidden;
 static void SetHidden(int hide)
