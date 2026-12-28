@@ -15,6 +15,9 @@ for i in 1 2 3 4 5 6 7 8 9 10; do
     sleep 1
 done
 # exp/kext: the daemon (stopped now) has stopped the kernel engine; unload the old kext so the daemon loads the new one
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+    rm -rf /Library/Extensions/Mbox3FW.kext   # Intel only: an Apple silicon Mac keeps the normal path
+fi
 if [ -d /Library/Extensions/Mbox3FW.kext ]; then
     chown -R root:wheel /Library/Extensions/Mbox3FW.kext /usr/local/bin/mbox3-engine 2>/dev/null
     chmod -R go-w /Library/Extensions/Mbox3FW.kext

@@ -26,6 +26,10 @@ status() {
 
 case "${1:-status}" in
 on)
+  if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
+    echo "The kernel engine (Mbox3FW.kext) is for Intel Macs only; this Mac keeps the normal path (\"Mbox 3 Pro (デーモン)\")."
+    exit 1
+  fi
   touch "$CONF"; sed -i '' '/^engine /d' "$CONF"; echo "engine 1" >> "$CONF"
   launchctl kickstart -k system/$LABEL
   echo "switching to the kernel engine..."; sleep 12

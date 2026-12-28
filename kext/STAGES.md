@@ -94,3 +94,5 @@ The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh r
   "Mbox 3 Pro (デーモン)" (the user's choice; Pro Tools did not show the "(kernel)" part). Fallback to the normal path
   only at startup, never mid-use: kext not loadable; three failed starts before the engine has run once; or the
   marker /var/db/mbox3d.kext-starting older than the boot (the Mac went down within a minute of starting the engine).
+  Apple silicon: the kext is x86_64 only. The installer removes it there, `mbox3-engine on` refuses, and the daemon
+  uses the normal path at once (no 30 s of load attempts) even with "engine 1" in the conf.

@@ -561,6 +561,13 @@ static int kext_load_once(void)
 }
 static void kext_prepare(void)
 {
+    int arm = 0;
+    size_t alen = sizeof arm;
+    if (sysctlbyname("hw.optional.arm64", &arm, &alen, NULL, 0) == 0 && arm) {
+        fprintf(stderr, "mbox3d: kernel engine: Mbox3FW.kext is for Intel Macs only; using the normal path\n");
+        g_engine = 0;
+        return;
+    }
     if (kext_loaded()) return;
     if (access(KEXT_PATH, R_OK) != 0) {
         fprintf(stderr, "mbox3d: kernel engine: %s is not installed; using the normal path\n", KEXT_PATH);
