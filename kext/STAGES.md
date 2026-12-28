@@ -91,7 +91,7 @@ The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh r
   plug-in lists no device, so only "Mbox 3 Pro (kernel)" shows; with the normal path (or no daemon) "Mbox 3 Pro" is
   back. The kext is unchanged (0.7.0d5).
 - Package 0.5.0-kext.10 (kext 0.7.0d6): the kernel engine's device is now plain "Mbox 3 Pro" and the plug-in's is
-  "Mbox 3 Pro (デーモン)" (the user's choice; Pro Tools did not show the "(kernel)" part). Fallback to the normal path
+  "Mbox 3 Pro (daemon)" (the user's choice; Pro Tools did not show the "(kernel)" part). Fallback to the normal path
   only at startup, never mid-use: kext not loadable; three failed starts before the engine has run once; or the
   marker /var/db/mbox3d.kext-starting older than the boot (the Mac went down within a minute of starting the engine).
   Apple silicon: the kext is x86_64 only. The installer removes it there, `mbox3-engine on` refuses, and the daemon

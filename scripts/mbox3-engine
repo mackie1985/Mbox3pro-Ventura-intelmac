@@ -4,7 +4,7 @@
 # Switch between the normal path (v0.4.1) and the kernel engine (Mbox3FW.kext, branch exp/kext). Installed by the
 # exp/kext package as /usr/local/bin/mbox3-engine.
 #   sudo mbox3-engine on                      use the kernel engine ("Mbox 3 Pro" in Audio MIDI Setup)
-#   sudo mbox3-engine off                     back to the normal path ("Mbox 3 Pro (デーモン)"); also the first thing after a panic
+#   sudo mbox3-engine off                     back to the normal path ("Mbox 3 Pro (daemon)"); also the first thing after a panic
 #   sudo mbox3-engine status                  which path runs, the kext's statistics, the daemon's last lines
 #   sudo mbox3-engine tune OUT IN [OUTLAT INLAT]
 #                                             output / input sample offsets (and the reported latencies), frames at
@@ -27,7 +27,7 @@ status() {
 case "${1:-status}" in
 on)
   if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ]; then
-    echo "The kernel engine (Mbox3FW.kext) is for Intel Macs only; this Mac keeps the normal path (\"Mbox 3 Pro (デーモン)\")."
+    echo "The kernel engine (Mbox3FW.kext) is for Intel Macs only; this Mac keeps the normal path (\"Mbox 3 Pro (daemon)\")."
     exit 1
   fi
   touch "$CONF"; sed -i '' '/^engine /d' "$CONF"; echo "engine 1" >> "$CONF"
@@ -42,7 +42,7 @@ off)
   launchctl kickstart -k system/$LABEL
   sleep 6
   kmutil unload -b "$ID" 2>/dev/null && echo "kext unloaded"
-  echo "normal path (\"Mbox 3 Pro (デーモン)\")"; tail -n 5 "$LOG"
+  echo "normal path (\"Mbox 3 Pro (daemon)\")"; tail -n 5 "$LOG"
   ;;
 status|report)
   status

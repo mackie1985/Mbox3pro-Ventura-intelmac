@@ -31,7 +31,7 @@
 #define kZeroPeriod 2048u
 #define kDeviceUID  "Mbox3ProDevice_UID"
 #define kModelUID   "Mbox3ProModel_UID"
-#define kDeviceName "Mbox 3 Pro (デーモン)"   /* exp/kext: the kernel engine's device is the plain "Mbox 3 Pro" */
+#define kDeviceName "Mbox 3 Pro (daemon)"   /* exp/kext: the kernel engine's device is the plain "Mbox 3 Pro" */
 #define kManufacturer "mbox3pro-driver"
 
 /* ------------------------------------------------------------ shared state */

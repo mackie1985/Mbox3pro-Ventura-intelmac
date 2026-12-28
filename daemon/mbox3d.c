@@ -487,7 +487,7 @@ static int g_kernel_ran;      /* the kernel engine delivered frames since the da
 static int g_kernel_fails;    /* starts in a row that did not get there */
 static void kernel_fallback(const char *why)
 {
-    fprintf(stderr, "mbox3d: kernel engine: %s; using the normal path (\"Mbox 3 Pro (デーモン)\") until the daemon or the "
+    fprintf(stderr, "mbox3d: kernel engine: %s; using the normal path (\"Mbox 3 Pro (daemon)\") until the daemon or the "
                     "Mac is restarted (sudo mbox3-engine status shows the setting)\n", why);
     g_engine = 0;
     atomic_store(&g_shm->hide_device, 0u);
