@@ -48,7 +48,7 @@
 #include <sys/errno.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.5.0 (kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.5.1d1 (latency trial 2; kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -59,7 +59,7 @@ enum {
     TX_NODATA_BYTES = 8,
     TX_CB_EVERY = 8,                  /* send completion report every 1 ms */
     RX_PACKETS = 512,                 /* 64 ms */
-    RX_CB_EVERY = 4,                  /* receive callback every 0.5 ms */
+    RX_CB_EVERY = 4,                  /* default: receive callback every 0.5 ms (setting rx_every: 1, 2 or 4) */
     MAX_DATA_PER_LAP = 480,           /* 48 / 96 kHz */
     MAX_NFRAMES = 480 * 16,           /* 96 kHz: the largest sample buffer */
 };
@@ -119,6 +119,9 @@ static UInt32 lat_at_rate(int v, int def, UInt32 half)
 }
 static UInt32 out_latency_now(void) { return lat_at_rate(gOutLatency, 41, dev_part() / 2); }
 static UInt32 in_latency_now(void) { return lat_at_rate(gInLatency, 41, dev_part() - dev_part() / 2); }
+/* latency trial: both are read when the engine starts */
+static int gRxEvery = RX_CB_EVERY;    /* packets per receive callback: 4, 2 or 1; fewer = received audio is there sooner */
+static int gSytCycles = 0;            /* SYT presentation offset in bus cycles, 1..10; 0 = what the daemon asks for (6) */
 static volatile uint32_t gReqRate;    /* the rate CoreAudio last asked for (0 = none); the daemon follows it */
 
 /* ------------------------------------------------------------------ state */
@@ -144,7 +147,8 @@ struct EngineState {
     uint16_t txLastCycle[TX_SLOTS];
     uint16_t dslot[MAX_DATA_PER_LAP]; /* data packet k -> slot */
     CbGroup txGroup[TX_SLOTS / TX_CB_EVERY];
-    CbGroup rxGroup[RX_PACKETS / RX_CB_EVERY];
+    CbGroup rxGroup[RX_PACKETS];      /* RX_PACKETS / rxEvery used */
+    unsigned rxEvery;                 /* packets per receive callback in this run */
     unsigned txNext, rxNext;
     uint32_t node, txChan, rxChan, sytLatency;
 
@@ -174,6 +178,8 @@ struct EngineState {
     volatile int64_t clipAheadMin;
     volatile int64_t inMarginMin;     /* frames between the end of an input read and the last received frame */
     volatile uint64_t inLate;         /* input reads that reached past the received frames */
+    volatile uint64_t clipLow[3];     /* output writes closer to the send position than 8 / 16 / 32 frames (44.1 kHz time) */
+    volatile uint64_t inLow[3];       /* input reads closer to the last received frame than 8 / 16 / 32 frames */
     volatile uint64_t txCbGapMaxNs, rxCbGapMaxNs, txCbLast, rxCbLast;
     volatile uint32_t lastTxTs, lastRxTs;   /* raw, for checking the time stamp format */
 };
@@ -352,7 +358,10 @@ static void rx_callback(void *refcon)
 {
     CbGroup *g = (CbGroup *)refcon;
     EngineState *e = g->e;
-    for (unsigned j = g->first; j < g->first + RX_CB_EVERY; j++) e->rxDcl[j]->update();
+    /* only the slots not consumed yet (consumed = FILL_PATTERN): a late callback finds packets of its group already taken
+     * by an earlier one, and a stamp written now would be read one ring (512 packets) later as that packet's own */
+    for (unsigned j = g->first; j < g->first + e->rxEvery; j++)
+        if (*(volatile uint32_t *)(e->rxBuf + (size_t)j * RX_STRIDE) != FILL_PATTERN) e->rxDcl[j]->update();
     uint64_t t = now_ns();
     if (e->rxCbLast && t - e->rxCbLast > e->rxCbGapMaxNs) e->rxCbGapMaxNs = t - e->rxCbLast;
     e->rxCbLast = t;
@@ -360,9 +369,14 @@ static void rx_callback(void *refcon)
         unsigned i = e->rxNext;
         uint8_t *b = e->rxBuf + (size_t)i * RX_STRIDE;
         uint8_t *nb = e->rxBuf + (size_t)((i + 1) % RX_PACKETS) * RX_STRIDE;
-        /* a slot is complete once the next one has a header too (the DMA fills them in order) */
+        /* a slot is complete once its DCL has a time stamp (update() above reads it from the finished descriptor), or
+         * once the next one has a header too (the DMA fills them in order). Until 0.5.0 only the second test was used,
+         * which held the last packet of each group back until the next callback, 0.5 ms later. */
         if (*(volatile uint32_t *)b == FILL_PATTERN) break;
-        if (*(volatile uint32_t *)nb == FILL_PATTERN) break;
+        if (e->rxTs[i] == 0xffffffffu) {
+            if (*(volatile uint32_t *)nb == FILL_PATTERN) break;
+            e->rxDcl[i]->update();    /* finished, but its own callback has not run yet: read its time stamp now */
+        }
         e->rxPackets++;
         const uint8_t *cip = b + 4;
         uint32_t q0 = get32(cip), q1 = get32(cip + 4);
@@ -557,6 +571,14 @@ IOReturn com_mbox3pro_Engine::performFormatChange(IOAudioStream *, const IOAudio
     return kIOReturnSuccess;
 }
 
+/* how often a margin gets small: below 8, 16 and 32 frames at 44.1 kHz (the same time at other rates) */
+static inline void count_low(volatile uint64_t c[3], int64_t frames)
+{
+    if (frames < (int64_t)at_rate(8)) c[0]++;
+    if (frames < (int64_t)at_rate(16)) c[1]++;
+    if (frames < (int64_t)at_rate(32)) c[2]++;
+}
+
 IOReturn com_mbox3pro_Engine::clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 first, UInt32 n,
                                                 const IOAudioStreamFormat *, IOAudioStream *)
 {
@@ -567,13 +589,18 @@ IOReturn com_mbox3pro_Engine::clipOutputSamples(const void *mixBuf, void *sample
     IOAF_Float32ToNativeInt32((const Float32 *)mixBuf + (size_t)first * CH, (SInt32 *)s, n * CH);
     if (!e) return kIOReturnSuccess;
     e->clipCalls++;
+    UInt32 gone = 0;                  /* frames at the start of this write whose packets have already been sent */
     {   /* how far ahead of the send position this lands */
         int64_t now = (int64_t)(current_frame(e) % NFRAMES);
         int64_t ahead = ((int64_t)first - now + NFRAMES) % NFRAMES;
         if (ahead > NFRAMES / 2) { ahead -= NFRAMES; e->clipLate++; }
         if (ahead < e->clipAheadMin) e->clipAheadMin = ahead;
+        count_low(e->clipLow, ahead);
+        /* written now they would go out one lap (80 ms) later; the bound keeps very large buffers, whose distance wraps
+         * past half a lap, out of this */
+        if (ahead < 0 && ahead > -(int64_t)(NFRAMES / 8)) gone = (UInt32)-ahead;
     }
-    for (UInt32 i = 0; i < n; i++) {
+    for (UInt32 i = gone; i < n; i++) {
         uint32_t f = first + i;
         unsigned slot = e->dslot[f / BPP];
         uint8_t *q = e->txBuf + (size_t)slot * TX_STRIDE + 8 + (size_t)(f % BPP) * BLOCK_BYTES;
@@ -597,6 +624,7 @@ IOReturn com_mbox3pro_Engine::convertInputSamples(const void *sampleBuf, void *d
             int64_t margin = (have - (int64_t)(first + n) + 2 * (int64_t)NFRAMES) % NFRAMES;
             if (margin > NFRAMES / 2) { margin -= NFRAMES; e->inLate++; }
             if (margin < e->inMarginMin) e->inMarginMin = margin;
+            count_low(e->inLow, margin);
         }
     }
     return kIOReturnSuccess;
@@ -666,7 +694,10 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
     EngineState *e = (EngineState *)IOMalloc(sizeof(EngineState));
     if (!e) return ENOMEM;
     bzero(e, sizeof *e);
-    e->node = node; e->txChan = txChan; e->rxChan = rxChan; e->sytLatency = syt;
+    e->node = node; e->txChan = txChan; e->rxChan = rxChan;
+    if (gSytCycles) syt = (uint32_t)gSytCycles;
+    e->sytLatency = syt;
+    e->rxEvery = (unsigned)gRxEvery;
     e->clipAheadMin = INT64_MAX;
     e->inMarginMin = INT64_MAX;
     for (unsigned s = 0, k = 0; s < TX_SLOTS; s++) if (slot_is_data(s)) e->dslot[k++] = (uint16_t)s;
@@ -715,7 +746,7 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
         e->txDcl[s]->setRefcon(g);
     }
 
-    /* receive program: 512 packets, 4 header bytes (the iso header) + payload, report every 4 */
+    /* receive program: 512 packets, 4 header bytes (the iso header) + payload, report every rxEvery (4, 2 or 1) */
     e->rxPool = e->ctl->createDCLPool(RX_PACKETS);
     if (!e->rxPool) { IOLog(LOGP "rx: DCL pool\n"); dma_free(e); return EIO; }
     for (unsigned i = 0; i < RX_PACKETS; i++) {
@@ -727,9 +758,9 @@ static int dma_start(uint32_t node, uint32_t txChan, uint32_t rxChan, uint32_t s
         e->rxDcl[i] = d;
     }
     e->rxDcl[RX_PACKETS - 1]->setBranch(e->rxDcl[0]);
-    for (unsigned i = RX_CB_EVERY - 1; i < RX_PACKETS; i += RX_CB_EVERY) {
-        CbGroup *g = &e->rxGroup[i / RX_CB_EVERY];
-        g->e = e; g->first = i + 1 - RX_CB_EVERY;
+    for (unsigned i = e->rxEvery - 1; i < RX_PACKETS; i += e->rxEvery) {
+        CbGroup *g = &e->rxGroup[i / e->rxEvery];
+        g->e = e; g->first = i + 1 - e->rxEvery;
         e->rxDcl[i]->setCallback(rx_callback);
         e->rxDcl[i]->setRefcon(g);
     }
@@ -867,8 +898,30 @@ static int int_setting(struct sysctl_oid *oidp, struct sysctl_req *req, int *var
     *var = v;                         /* applies when the audio device is next created */
     return 0;
 }
-static int sysctl_out_offset SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gOutOffset, 8, 1024); }
-static int sysctl_in_offset SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gInOffset, 8, 1024); }
+static int sysctl_rx_every SYSCTL_HANDLER_ARGS
+{
+    (void)arg1; (void)arg2;
+    int v = gRxEvery;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 1 && v != 2 && v != 4) return EINVAL;   /* has to divide RX_PACKETS */
+    gRxEvery = v;                     /* applies when the engine is next started */
+    return 0;
+}
+static int sysctl_syt SYSCTL_HANDLER_ARGS
+{
+    (void)arg1; (void)arg2;
+    int v = gSytCycles;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 10) return EINVAL;
+    gSytCycles = v;                   /* applies when the engine is next started */
+    return 0;
+}
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, rx_every, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_rx_every, "I", "packets per receive callback: 1, 2 or 4");
+SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, syt_cycles, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_syt, "I", "SYT presentation offset in bus cycles (0 = the daemon's value)");
+static int sysctl_out_offset SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gOutOffset, 0, 1024); }
+static int sysctl_in_offset SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gInOffset, 0, 1024); }
 static int sysctl_out_latency SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gOutLatency, 0, 2048); }
 static int sysctl_in_latency SYSCTL_HANDLER_ARGS { (void)arg1; (void)arg2; return int_setting(oidp, req, &gInLatency, 0, 2048); }
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, out_offset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_out_offset, "I", "output sample offset, frames");
@@ -876,7 +929,7 @@ SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, in_offset, CTLTYPE_INT | CTLFLAG_RW | CTLF
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, out_latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_out_latency, "I", "reported output latency, frames");
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, in_latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_in_latency, "I", "reported input latency, frames");
 
-#define REPORT_BYTES 2048
+#define REPORT_BYTES 4096
 static int sysctl_report SYSCTL_HANDLER_ARGS
 {
     (void)arg1; (void)arg2; (void)oidp;
@@ -907,6 +960,10 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
                       (long long)(e->clipAheadMin == INT64_MAX ? 0 : e->clipAheadMin), (unsigned long long)e->convCalls);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input reads: %llu past the received frames, closest %lld frames behind them\n",
                       (unsigned long long)e->inLate, (long long)(e->inMarginMin == INT64_MAX ? 0 : e->inMarginMin));
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "margins under 8 / 16 / 32 frames (at 44.1 kHz): output writes %llu / %llu / %llu, input reads %llu / %llu / %llu\n",
+                      (unsigned long long)e->clipLow[0], (unsigned long long)e->clipLow[1], (unsigned long long)e->clipLow[2],
+                      (unsigned long long)e->inLow[0], (unsigned long long)e->inLow[1], (unsigned long long)e->inLow[2]);
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "latency trial: receive callback every %u packets, SYT +%u cycles\n", e->rxEvery, (unsigned)e->sytLatency);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input place against the arrival cycle: largest difference %lld frames, set again %llu times\n",
                       (long long)e->rxOffMax, (unsigned long long)e->rxRetime);
         UInt32 ct = 0;
@@ -936,6 +993,7 @@ static int sysctl_reset SYSCTL_HANDLER_ARGS
         e->txLate = 0; e->rxDbcErr = 0; e->clipLate = 0; e->clipAheadMin = INT64_MAX;
         e->inLate = 0; e->inMarginMin = INT64_MAX; e->rxOffMax = 0; e->rxRetime = 0;
         e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0;
+        for (unsigned i = 0; i < 3; i++) { e->clipLow[i] = 0; e->inLow[i] = 0; }
     }
     return 0;
 }
@@ -945,6 +1003,7 @@ static struct sysctl_oid *const kOids[] = {
     &sysctl__debug_mbox3fw_engine, &sysctl__debug_mbox3fw_rx_frames, &sysctl__debug_mbox3fw_req_rate,
     &sysctl__debug_mbox3fw_out_offset, &sysctl__debug_mbox3fw_in_offset,
     &sysctl__debug_mbox3fw_out_latency, &sysctl__debug_mbox3fw_in_latency,
+    &sysctl__debug_mbox3fw_rx_every, &sysctl__debug_mbox3fw_syt_cycles,
     &sysctl__debug_mbox3fw_report, &sysctl__debug_mbox3fw_reset,
 };
 

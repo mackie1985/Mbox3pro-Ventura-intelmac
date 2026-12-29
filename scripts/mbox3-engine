@@ -6,9 +6,12 @@
 #   sudo mbox3-engine on                      use the kernel engine ("Mbox 3 Pro" in Audio MIDI Setup)
 #   sudo mbox3-engine off                     back to the normal path ("Mbox 3 Pro (daemon)"); also the first thing after a panic
 #   sudo mbox3-engine status                  which path runs, the kext's statistics, the daemon's last lines
-#   sudo mbox3-engine tune OUT IN [OUTLAT INLAT]
+#   sudo mbox3-engine tune OUT IN [OUTLAT INLAT [RXEVERY SYT]]
 #                                             output / input sample offsets (and the reported latencies), frames at
-#                                             44.1 kHz; they last until the kext is unloaded or the Mac restarts
+#                                             44.1 kHz; RXEVERY = packets per receive callback (4, 2 or 1), SYT =
+#                                             presentation offset in bus cycles (1 to 10, 0 = default); they last
+#                                             until the kext is unloaded or the Mac restarts
+#   sudo mbox3-engine tune default            all of them back to the installed defaults
 # The daemon loads the kext itself in kernel engine mode. A new kext build has to be allowed once in System Settings >
 # Privacy & Security and the Mac restarted; until then the daemon uses the normal path.
 set -u
@@ -48,14 +51,16 @@ status|report)
   status
   ;;
 tune)
-  [ $# -ge 3 ] || { echo "usage: sudo mbox3-engine tune OUT IN [OUTLAT INLAT]   (defaults: 48 64 41 41, frames at 44.1 kHz)"; exit 1; }
+  [ "${2:-}" = default ] && set -- tune 48 64 41 41 4 0
+  [ $# -ge 3 ] || { echo "usage: sudo mbox3-engine tune OUT IN [OUTLAT INLAT [RXEVERY SYT]]   (defaults: 48 64 41 41 4 0, frames at 44.1 kHz)"; exit 1; }
   sysctl -n debug.mbox3fw.report >/dev/null 2>&1 || { echo "Mbox3FW is not loaded: run 'sudo mbox3-engine on' first"; exit 1; }
   sysctl -w debug.mbox3fw.out_offset="$2" debug.mbox3fw.in_offset="$3" || exit 1
   if [ $# -ge 5 ]; then sysctl -w debug.mbox3fw.out_latency="$4" debug.mbox3fw.in_latency="$5" || exit 1; fi
+  if [ $# -ge 7 ]; then sysctl -w debug.mbox3fw.rx_every="$6" debug.mbox3fw.syt_cycles="$7" || exit 1; fi
   launchctl kickstart -k system/$LABEL     # the audio device is created again with the new values
   sleep 10
   status
   ;;
 *)
-  sed -n '5,13p' "$0"; exit 1 ;;
+  sed -n '5,18p' "$0"; exit 1 ;;
 esac

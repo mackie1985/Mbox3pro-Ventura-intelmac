@@ -96,3 +96,21 @@ The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh r
   marker /var/db/mbox3d.kext-starting older than the boot (the Mac went down within a minute of starting the engine).
   Apple silicon: the kext is x86_64 only. The installer removes it there, `mbox3-engine on` refuses, and the daemon
   uses the normal path at once (no 30 s of load attempts) even with "engine 1" in the conf.
+
+### Latency trial (branch exp/kext-latency, kext 0.5.1d1; not measured on hardware yet)
+
+At 44.1 kHz / buffer 64 the measured 322 is 2 x 64 + out offset 48 + in offset 64 + 82 (SYT offset, converters, cable).
+Defaults are those of 0.5.0; every limit below is a setting, so one build covers all steps:
+- Output offset 0 to 1024 (was 8 to 1024). Distance to the send position = buffer + out offset - the time CoreAudio and the
+  app take: 32 to 48 frames in the short runs, 92 once in 69 minutes. The controller also reads a packet ahead of its
+  cycle (assumed 1 to 2 cycles, not measured). A write that is already late is dropped instead of going out a lap later.
+- Input offset 0 to 1024. Received packets count as complete when their DCL has a time stamp, and `rx_every` (4, 2 or 1
+  packets per receive callback) shortens the wait. About 8 frames (one packet) is the least that can work with 1.
+- `syt_cycles` 1 to 10 (0 = the daemon's 6), 5.5 frames each at 44.1 kHz. Whether the device follows it is not known. If the clock
+  does not lock three times, the daemon falls back to the daemon version until the next `tune`.
+- The send callback grouping (8) does not add to the round trip: the audio is written straight into the packets.
+- The report counts how often a margin falls below 8 / 16 / 32 frames.
+- A late receive callback could leave a time stamp behind that was read one ring (512 packets) later; it now skips packets
+  already consumed.
+`sudo mbox3-engine tune 0 8 41 41 1 0` = out 0, in 8, a callback per packet (2 x buffer + 90, 218 at buffer 64);
+`sudo mbox3-engine tune default` = as 0.5.0.
