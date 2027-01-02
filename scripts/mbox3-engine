@@ -21,9 +21,20 @@ CONF=/var/db/mbox3d.conf
 LOG=/var/log/mbox3d.log
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 
+# the kext's report; "  @<seconds since 1970>.<ms> ..." lines get the local time (for comparing with `log show`)
+report() {
+  r=$(sysctl -n debug.mbox3fw.report 2>/dev/null) || return 1
+  printf '%s\n' "$r" | while IFS= read -r l; do
+    case "$l" in
+      "  @"[0-9]*.*) t=${l#  @}; echo "  $(date -r "${t%%.*}" '+%Y-%m-%d %H:%M:%S').${t#*.}" ;;
+      *) printf '%s\n' "$l" ;;
+    esac
+  done
+}
+
 status() {
   if grep -q '^engine 1' "$CONF" 2>/dev/null; then echo "setting: kernel version (engine 1 in $CONF)"; else echo "setting: daemon version"; fi
-  echo "--- kext"; sysctl -n debug.mbox3fw.report 2>/dev/null || echo "Mbox3FW is not loaded"
+  echo "--- kext"; report || echo "Mbox3FW is not loaded"
   echo "--- daemon log"; tail -n 10 "$LOG"
 }
 

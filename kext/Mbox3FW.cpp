@@ -46,9 +46,10 @@
 #include <kern/clock.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
+#include <sys/time.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.5.1d1 (latency trial 2; kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.5.1d2 (latency trial 3; kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
@@ -129,6 +130,15 @@ static volatile uint32_t gReqRate;    /* the rate CoreAudio last asked for (0 = 
 struct EngineState;
 struct CbGroup { EngineState *e; unsigned first; };   /* one per callback DCL: which DCLs to update before reading */
 
+/* the latest late reads and writes, for matching with the Mac's own log: a fixed ring, written without locks or logging */
+enum { EVENTS = 16, EV_IN = 1, EV_OUT = 2 };
+struct LateEvent {
+    volatile uint64_t ns;             /* uptime; written last, 0 while the entry is being filled */
+    int32_t kind, frames;             /* frames: EV_IN = the margin (negative), EV_OUT = frames ahead of the send position */
+    uint32_t missing;                 /* EV_IN: frames still missing after taking packets in */
+    uint32_t sinceCbUs;               /* EV_IN: time since the last receive callback */
+};
+
 struct EngineState {
     IOFireWireController *ctl;
     IOBufferMemoryDescriptor *txMD, *rxMD;
@@ -150,6 +160,7 @@ struct EngineState {
     CbGroup rxGroup[RX_PACKETS];      /* RX_PACKETS / rxEvery used */
     unsigned rxEvery;                 /* packets per receive callback in this run */
     unsigned txNext, rxNext;
+    volatile uint32_t rxOwner;        /* 1 while a thread takes in received packets (rx_acquire) */
     uint32_t node, txChan, rxChan, sytLatency;
 
     /* timeline: absolute bus cycles (8000 per second, extended past the 128 s wrap of the cycle timer) */
@@ -178,9 +189,16 @@ struct EngineState {
     volatile int64_t clipAheadMin;
     volatile int64_t inMarginMin;     /* frames between the end of an input read and the last received frame */
     volatile uint64_t inLate;         /* input reads that reached past the received frames */
+    volatile uint64_t inSaved;        /* of those: the packets were in memory already and were taken in just before the read */
+    volatile uint64_t inPatched, inPatchedFrames;   /* of those: frames really missing, faded out instead of old audio */
+    uint32_t inGapNext;               /* buffer frame after a patched gap: the next read fades in there (only convertInputSamples) */
+    int inGap;
     volatile uint64_t clipLow[3];     /* output writes closer to the send position than 8 / 16 / 32 frames (44.1 kHz time) */
     volatile uint64_t inLow[3];       /* input reads closer to the last received frame than 8 / 16 / 32 frames */
     volatile uint64_t txCbGapMaxNs, rxCbGapMaxNs, txCbLast, rxCbLast;
+    volatile uint64_t txCbGapAt, rxCbGapAt;   /* uptime (ns) at the end of the longest gap */
+    LateEvent ev[EVENTS];
+    volatile uint32_t evN;            /* events so far; entry = number % EVENTS */
     volatile uint32_t lastTxTs, lastRxTs;   /* raw, for checking the time stamp format */
 };
 
@@ -200,6 +218,19 @@ static uint64_t now_ns(void)
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns;
+}
+
+static void note_late(EngineState *e, int kind, int64_t frames, uint32_t missing, uint32_t sinceCbUs)
+{
+    LateEvent *v = &e->ev[__sync_fetch_and_add(&e->evN, 1u) % EVENTS];
+    v->ns = 0;
+    __sync_synchronize();
+    v->kind = kind;
+    v->frames = (int32_t)(frames < -1000000 ? -1000000 : frames);
+    v->missing = missing;
+    v->sinceCbUs = sinceCbUs;
+    __sync_synchronize();
+    v->ns = now_ns();
 }
 
 static inline void put32(uint8_t *p, uint32_t v) { OSWriteBigInt32(p, 0, v); }
@@ -308,7 +339,7 @@ static void tx_callback(void *refcon)
      * the callback, is not exported on macOS 13; update() is virtual, so it needs no import) */
     for (unsigned j = g->first; j < g->first + TX_CB_EVERY; j++) e->txDcl[j]->update();
     uint64_t t = now_ns();
-    if (e->txCbLast && t - e->txCbLast > e->txCbGapMaxNs) e->txCbGapMaxNs = t - e->txCbLast;
+    if (e->txCbLast && t - e->txCbLast > e->txCbGapMaxNs) { e->txCbGapMaxNs = t - e->txCbLast; e->txCbGapAt = t; }
     e->txCbLast = t;
     for (;;) {
         unsigned s = e->txNext;
@@ -354,29 +385,44 @@ static void tx_callback(void *refcon)
 
 /* ---------------------------------------------------------- receive side */
 
-static void rx_callback(void *refcon)
+/* Two threads take packets in: the FireWire callbacks and, when a read comes before its callback, CoreAudio's read. One
+ * at a time: a try-only flag, never waited on for more than `ns`, so it cannot deadlock in whatever context the callers
+ * run. Who does not get it leaves the packets where they are; the next callback takes them. */
+static bool rx_acquire(EngineState *e, uint64_t ns)
 {
-    CbGroup *g = (CbGroup *)refcon;
-    EngineState *e = g->e;
-    /* only the slots not consumed yet (consumed = FILL_PATTERN): a late callback finds packets of its group already taken
-     * by an earlier one, and a stamp written now would be read one ring (512 packets) later as that packet's own */
-    for (unsigned j = g->first; j < g->first + e->rxEvery; j++)
-        if (*(volatile uint32_t *)(e->rxBuf + (size_t)j * RX_STRIDE) != FILL_PATTERN) e->rxDcl[j]->update();
-    uint64_t t = now_ns();
-    if (e->rxCbLast && t - e->rxCbLast > e->rxCbGapMaxNs) e->rxCbGapMaxNs = t - e->rxCbLast;
-    e->rxCbLast = t;
-    for (;;) {
+    if (__sync_bool_compare_and_swap(&e->rxOwner, 0u, 1u)) return true;
+    uint64_t t0 = now_ns();
+    do {
+        __asm__ volatile("pause");
+        if (!e->rxOwner && __sync_bool_compare_and_swap(&e->rxOwner, 0u, 1u)) return true;
+    } while (now_ns() - t0 < ns);
+    return false;
+}
+static void rx_release(EngineState *e) { __sync_lock_release(&e->rxOwner); }
+
+/* frames that will never arrive (lost packets, a new place further on): silence, not the audio of a lap ago */
+static void in_silence(uint64_t from, uint64_t frames)
+{
+    if (!gInBuf) return;
+    if (frames > NFRAMES) frames = NFRAMES;
+    for (uint64_t f = 0; f < frames; f++) bzero(gInBuf + (size_t)((from + f) % NFRAMES) * CH, CH * sizeof(int32_t));
+}
+
+/* Takes in the finished packets in ring order, at most `most`; the caller holds rxOwner. Returns how many. */
+static unsigned rx_take_in(EngineState *e, unsigned most)
+{
+    unsigned done = 0;
+    while (done < most) {
         unsigned i = e->rxNext;
         uint8_t *b = e->rxBuf + (size_t)i * RX_STRIDE;
         uint8_t *nb = e->rxBuf + (size_t)((i + 1) % RX_PACKETS) * RX_STRIDE;
-        /* a slot is complete once its DCL has a time stamp (update() above reads it from the finished descriptor), or
-         * once the next one has a header too (the DMA fills them in order). Until 0.5.0 only the second test was used,
-         * which held the last packet of each group back until the next callback, 0.5 ms later. */
+        /* a slot is complete once its DCL has a time stamp (the callback's update() reads it from the finished
+         * descriptor), or once the next one has a header too (the DMA fills them in order). Until 0.5.0 only the second
+         * test was used, which held the last packet of each group back until the next callback, 0.5 ms later. */
         if (*(volatile uint32_t *)b == FILL_PATTERN) break;
-        if (e->rxTs[i] == 0xffffffffu) {
-            if (*(volatile uint32_t *)nb == FILL_PATTERN) break;
-            e->rxDcl[i]->update();    /* finished, but its own callback has not run yet: read its time stamp now */
-        }
+        if (*(volatile UInt32 *)&e->rxTs[i] == 0xffffffffu && *(volatile uint32_t *)nb == FILL_PATTERN) break;
+        __sync_synchronize();
+        done++;
         e->rxPackets++;
         const uint8_t *cip = b + 4;
         uint32_t q0 = get32(cip), q1 = get32(cip + 4);
@@ -384,13 +430,15 @@ static void rx_callback(void *refcon)
         if (syt != 0xffff && dbs == 9) {
             uint32_t dbc = q0 & 0xff;
             e->rxData++;
-            if (!e->rxAnchored && e->haveLap) {
+            if (!e->rxAnchored && e->haveLap && e->rxTs[i] != 0xffffffffu) {
                 uint32_t ts = e->rxTs[i];
                 e->lastRxTs = ts;
                 IOSimpleLockLock(gTlLock);
-                uint64_t abs = (ts != 0xffffffffu) ? extend_raw(e->lastAbs, ts) : e->lastAbs;
-                e->inPos = frame_at_cycle(e, abs);
+                uint64_t abs = extend_raw(e->lastAbs, ts);
+                uint64_t pos = frame_at_cycle(e, abs);
                 IOSimpleLockUnlock(gTlLock);
+                if (e->inPos && pos > e->inPos) in_silence(e->inPos, pos - e->inPos);
+                e->inPos = pos;
                 e->rxAnchored = 1;
                 e->rxCalN = 0; e->rxCalSum = 0;
                 e->rxHaveDbc = 0;
@@ -399,7 +447,7 @@ static void rx_callback(void *refcon)
                 if (e->rxHaveDbc && dbc != ((e->rxLastDbc + BPP) & 0xff)) {
                     e->rxDbcErr++;
                     unsigned gap = (dbc - e->rxLastDbc - BPP) & 0xff;
-                    if (gap < 128) e->inPos += gap;     /* lost packets: keep the place in time */
+                    if (gap < 128) { in_silence(e->inPos, gap); e->inPos += gap; }   /* lost packets: keep the place in time */
                     else { e->rxAnchored = 0; e->rxReanchor++; }
                 }
                 e->rxLastDbc = dbc;
@@ -439,14 +487,42 @@ static void rx_callback(void *refcon)
                         const uint8_t *q = cip + 8 + (size_t)blk * BLOCK_BYTES;
                         for (unsigned ch = 0; ch < CH; ch++) dst[ch] = (int32_t)((get32(q + ch * 4) & 0xffffffu) << 8);
                     }
+                    __sync_synchronize();    /* the audio is there before the position says so */
                     e->inPos += BPP;
                     e->rxFrames += BPP;
                 }
             }
         }
-        *(volatile uint32_t *)b = FILL_PATTERN;
+        *(volatile uint32_t *)b = FILL_PATTERN;      /* in this order: rx_callback relies on it */
+        __sync_synchronize();
         e->rxTs[i] = 0xffffffffu;
         e->rxNext = (i + 1) % RX_PACKETS;
+    }
+    return done;
+}
+
+static void rx_callback(void *refcon)
+{
+    CbGroup *g = (CbGroup *)refcon;
+    EngineState *e = g->e;
+    /* only the slots not consumed yet (consumed = FILL_PATTERN): a late callback finds packets of its group already taken
+     * in, and a stamp written now would be read one ring (512 packets) later as that packet's own */
+    for (unsigned j = g->first; j < g->first + e->rxEvery; j++)
+        if (*(volatile uint32_t *)(e->rxBuf + (size_t)j * RX_STRIDE) != FILL_PATTERN) e->rxDcl[j]->update();
+    /* a read may have taken a packet in between that test and update(): remove such a stamp again. The barrier puts the
+     * stamps before the second look at the headers; a slot consumed after that look has its stamp cleared by rx_take_in. */
+    __sync_synchronize();
+    for (unsigned j = g->first; j < g->first + e->rxEvery; j++)
+        if (*(volatile uint32_t *)(e->rxBuf + (size_t)j * RX_STRIDE) == FILL_PATTERN) e->rxTs[j] = 0xffffffffu;
+    uint64_t t = now_ns();
+    if (e->rxCbLast && t - e->rxCbLast > e->rxCbGapMaxNs) { e->rxCbGapMaxNs = t - e->rxCbLast; e->rxCbGapAt = t; }
+    e->rxCbLast = t;
+    /* a few packets at a time, so a read that waits for the flag gets it soon */
+    unsigned n = 4, total = 0;
+    while (n == 4 && total < RX_PACKETS && rx_acquire(e, 20000)) {
+        n = rx_take_in(e, 4);
+        rx_release(e);
+        total += n;
     }
 }
 
@@ -593,9 +669,10 @@ IOReturn com_mbox3pro_Engine::clipOutputSamples(const void *mixBuf, void *sample
     {   /* how far ahead of the send position this lands */
         int64_t now = (int64_t)(current_frame(e) % NFRAMES);
         int64_t ahead = ((int64_t)first - now + NFRAMES) % NFRAMES;
-        if (ahead > NFRAMES / 2) { ahead -= NFRAMES; e->clipLate++; }
+        if (ahead > NFRAMES - NFRAMES / 4) { ahead -= NFRAMES; e->clipLate++; }   /* up to 3/4 of a lap ahead: large buffers */
         if (ahead < e->clipAheadMin) e->clipAheadMin = ahead;
         count_low(e->clipLow, ahead);
+        if (ahead < (int64_t)at_rate(16)) note_late(e, EV_OUT, ahead, 0, 0);   /* the controller may have read that packet already */
         /* written now they would go out one lap (80 ms) later; the bound keeps very large buffers, whose distance wraps
          * past half a lap, out of this */
         if (ahead < 0 && ahead > -(int64_t)(NFRAMES / 8)) gone = (UInt32)-ahead;
@@ -610,23 +687,91 @@ IOReturn com_mbox3pro_Engine::clipOutputSamples(const void *mixBuf, void *sample
     return kIOReturnSuccess;
 }
 
+/* Received frames beyond the end of a read (negative: that many are not there yet). Counted from the send position, so a
+ * long stall does not wrap into a margin that looks fine; reads may end up to 3/4 of a lap in the past (large buffers). */
+static bool input_margin(EngineState *e, uint32_t end, int64_t *margin)
+{
+    if (!e->rxAnchored || !e->haveLap) return false;
+    int64_t now = (int64_t)current_frame(e);
+    if (!now) return false;
+    int64_t d = ((int64_t)end - now % NFRAMES + NFRAMES) % NFRAMES;   /* read end - send position, 0 .. a lap */
+    if (d > NFRAMES / 4) d -= NFRAMES;
+    *margin = (int64_t)e->inPos - (now + d);
+    return true;
+}
+
+/* The last `missing` frames of a read are not there: the buffer still holds the audio of one lap (80 ms) ago. Fade the
+ * last good frame out into silence instead, and fade the next read in. Integer only, converted like the rest. */
+static void patch_gap(EngineState *e, const int32_t *src, Float32 *dst, UInt32 first, UInt32 n, UInt32 missing)
+{
+    enum { FADE = 16 };
+    int32_t tmp[FADE * CH] __attribute__((aligned(16)));
+    const UInt32 good = n - missing;
+    const bool resume = e->inGap && e->inGapNext == first;   /* directly after a gap */
+    UInt32 in = 0;
+    if (resume && good) {
+        in = good < FADE ? good : (UInt32)FADE;
+        for (UInt32 k = 0; k < in; k++)
+            for (unsigned ch = 0; ch < CH; ch++)
+                tmp[k * CH + ch] = (int32_t)((int64_t)src[(size_t)(first + k) * CH + ch] * (int64_t)(k + 1) / (FADE + 1));
+        IOAF_NativeInt32ToFloat32((const SInt32 *)tmp, dst, in * CH);
+    }
+    if (missing) {
+        int32_t last[CH];
+        for (unsigned ch = 0; ch < CH; ch++) {
+            if (good) last[ch] = in == good ? tmp[(size_t)(good - 1) * CH + ch] : src[(size_t)(first + good - 1) * CH + ch];
+            else last[ch] = resume ? 0 : src[(size_t)((first + NFRAMES - 1) % NFRAMES) * CH + ch];
+        }
+        UInt32 out = missing < FADE ? missing : (UInt32)FADE;
+        for (UInt32 k = 0; k < out; k++)
+            for (unsigned ch = 0; ch < CH; ch++)
+                tmp[k * CH + ch] = (int32_t)((int64_t)last[ch] * (int64_t)(out - k) / (int64_t)(out + 1));
+        IOAF_NativeInt32ToFloat32((const SInt32 *)tmp, dst + (size_t)good * CH, out * CH);
+        if (missing > out) bzero(dst + (size_t)(good + out) * CH, (size_t)(missing - out) * CH * sizeof(Float32));
+    }
+    e->inGap = missing != 0;
+    e->inGapNext = (first + n) % NFRAMES;
+}
+
 IOReturn com_mbox3pro_Engine::convertInputSamples(const void *sampleBuf, void *destBuf, UInt32 first, UInt32 n,
                                                   const IOAudioStreamFormat *, IOAudioStream *)
 {
     if (first >= NFRAMES) return kIOReturnSuccess;
     if (first + n > NFRAMES) n = NFRAMES - first;
-    IOAF_NativeInt32ToFloat32((const SInt32 *)sampleBuf + (size_t)first * CH, (Float32 *)destBuf, n * CH);
     EngineState *e = gE;
+    UInt32 missing = 0;
+    int64_t margin = 0;
     if (e) {
         e->convCalls++;
-        if (e->rxAnchored) {
-            int64_t have = (int64_t)(e->inPos % NFRAMES);
-            int64_t margin = (have - (int64_t)(first + n) + 2 * (int64_t)NFRAMES) % NFRAMES;
-            if (margin > NFRAMES / 2) { margin -= NFRAMES; e->inLate++; }
+        if (input_margin(e, first + n, &margin)) {
             if (margin < e->inMarginMin) e->inMarginMin = margin;
             count_low(e->inLow, margin);
+            if (margin < 0) {
+                e->inLate++;
+                const int64_t behind = margin;
+                const uint64_t cb = e->rxCbLast, t = now_ns();
+                /* the callback is late, but the packets may be in memory: take them in now. Not before the input place is
+                 * settled (256 packets after an anchor), which needs the time stamps only the callback reads. */
+                for (unsigned tries = 0; margin < 0 && tries < RX_PACKETS / 4; tries++) {
+                    if (e->rxCalN < 256 || !rx_acquire(e, 20000)) break;
+                    unsigned got = rx_take_in(e, 4);
+                    rx_release(e);
+                    if (!input_margin(e, first + n, &margin) || !got) break;
+                }
+                if (margin < 0) {
+                    missing = -margin < (int64_t)n ? (UInt32)-margin : n;
+                    e->inPatched++;
+                    e->inPatchedFrames += missing;
+                } else {
+                    e->inSaved++;
+                }
+                note_late(e, EV_IN, behind, missing, t > cb ? (uint32_t)((t - cb) / 1000) : 0u);
+            }
         }
     }
+    __sync_synchronize();
+    IOAF_NativeInt32ToFloat32((const SInt32 *)sampleBuf + (size_t)first * CH, (Float32 *)destBuf, n * CH);
+    if (e && (missing || e->inGap)) patch_gap(e, (const int32_t *)sampleBuf, (Float32 *)destBuf, first, n, missing);
     return kIOReturnSuccess;
 }
 
@@ -929,7 +1074,7 @@ SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, in_offset, CTLTYPE_INT | CTLFLAG_RW | CTLF
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, out_latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_out_latency, "I", "reported output latency, frames");
 SYSCTL_PROC(_debug_mbox3fw, OID_AUTO, in_latency, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_in_latency, "I", "reported input latency, frames");
 
-#define REPORT_BYTES 4096
+#define REPORT_BYTES 8192
 static int sysctl_report SYSCTL_HANDLER_ARGS
 {
     (void)arg1; (void)arg2; (void)oidp;
@@ -960,12 +1105,40 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
                       (long long)(e->clipAheadMin == INT64_MAX ? 0 : e->clipAheadMin), (unsigned long long)e->convCalls);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input reads: %llu past the received frames, closest %lld frames behind them\n",
                       (unsigned long long)e->inLate, (long long)(e->inMarginMin == INT64_MAX ? 0 : e->inMarginMin));
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "late input reads: %llu saved (taken in just before the read), %llu patched (%llu frames missing, faded out)\n",
+                      (unsigned long long)e->inSaved, (unsigned long long)e->inPatched, (unsigned long long)e->inPatchedFrames);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "margins under 8 / 16 / 32 frames (at 44.1 kHz): output writes %llu / %llu / %llu, input reads %llu / %llu / %llu\n",
                       (unsigned long long)e->clipLow[0], (unsigned long long)e->clipLow[1], (unsigned long long)e->clipLow[2],
                       (unsigned long long)e->inLow[0], (unsigned long long)e->inLow[1], (unsigned long long)e->inLow[2]);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "latency trial: receive callback every %u packets, SYT +%u cycles\n", e->rxEvery, (unsigned)e->sytLatency);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input place against the arrival cycle: largest difference %lld frames, set again %llu times\n",
                       (long long)e->rxOffMax, (unsigned long long)e->rxRetime);
+        {   /* wall clock = now - age; an engine run does not outlive the Mac's sleep, so the uptime clock is enough.
+             * "  @" + seconds since 1970: mbox3-engine turns it into local time. */
+            struct timeval tv;
+            microtime(&tv);
+            const uint64_t up = now_ns(), wall = (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec;
+            #define WALL_US(ns) (wall - (up > (ns) ? (up - (ns)) / 1000 : 0))
+            n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "longest callback gaps:\n");
+            if (e->txCbGapAt) { uint64_t w = WALL_US(e->txCbGapAt); n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u send %llu us\n", (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (unsigned long long)(e->txCbGapMaxNs / 1000)); }
+            if (e->rxCbGapAt) { uint64_t w = WALL_US(e->rxCbGapAt); n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u receive %llu us\n", (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (unsigned long long)(e->rxCbGapMaxNs / 1000)); }
+            const uint32_t total = e->evN, show = total < EVENTS ? total : (uint32_t)EVENTS;
+            n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "late reads and writes: %u, the last %u:\n", (unsigned)total, (unsigned)show);
+            for (uint32_t k = total - show; k != total; k++) {
+                const LateEvent *v = &e->ev[k % EVENTS];
+                const uint64_t ns = v->ns;
+                if (!ns) continue;    /* being written right now */
+                const uint64_t w = WALL_US(ns);
+                if (v->kind == EV_OUT)
+                    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u output write only %d frames ahead\n",
+                                  (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (int)v->frames);
+                else
+                    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u input read %d frames early, %s (%u missing); last receive callback %u us before\n",
+                                  (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (int)-v->frames,
+                                  v->missing ? "patched" : "saved", (unsigned)v->missing, (unsigned)v->sinceCbUs);
+            }
+            #undef WALL_US
+        }
         UInt32 ct = 0;
         e->ctl->getCycleTime(ct);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input position minus send position: %lld frames; send position %llu (lap %llu)\n",
@@ -991,8 +1164,8 @@ static int sysctl_reset SYSCTL_HANDLER_ARGS
     EngineState *e = gE;
     if (v && e) {
         e->txLate = 0; e->rxDbcErr = 0; e->clipLate = 0; e->clipAheadMin = INT64_MAX;
-        e->inLate = 0; e->inMarginMin = INT64_MAX; e->rxOffMax = 0; e->rxRetime = 0;
-        e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0;
+        e->inLate = 0; e->inSaved = 0; e->inPatched = 0; e->inPatchedFrames = 0; e->inMarginMin = INT64_MAX; e->rxOffMax = 0; e->rxRetime = 0;
+        e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0; e->txCbGapAt = 0; e->rxCbGapAt = 0; e->evN = 0;
         for (unsigned i = 0; i < 3; i++) { e->clipLow[i] = 0; e->inLow[i] = 0; }
     }
     return 0;

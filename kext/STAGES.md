@@ -114,3 +114,15 @@ Defaults are those of 0.5.0; every limit below is a setting, so one build covers
   already consumed.
 `sudo mbox3-engine tune 0 8 41 41 1 0` = out 0, in 8, a callback per packet (2 x buffer + 90, 218 at buffer 64);
 `sudo mbox3-engine tune default` = as 0.5.0.
+
+Measured with 0.5.1d1 (44.1 kHz, buffer 64, a callback per packet): out 8 / in 16 gives 234 samples. Out 16 / in 16 (242 by
+calculation) recorded 5 minutes twice, with four input dropouts of 4 to 12 samples in one recording and none in the other.
+Each dropout was the audio of one lap (80 ms) earlier: the packets had not been taken in yet when CoreAudio read.
+
+0.5.1d2:
+- A read that comes before its receive callback takes in the packets that are already in memory ("saved" in the report).
+  The callback and the read share a try-only flag that is never waited on for more than 20 us.
+- What is still missing is faded out to silence and the next read fades in ("patched"). Frames of lost packets are silent too.
+- The report lists the last 16 late reads and writes with their time, in a fixed ring; the audio path does no logging.
+- Checked in a host simulation with the audio itself compared (late callbacks, missing packets, buffers 14 to 2048, separate
+  threads). Not on the Mac yet.
