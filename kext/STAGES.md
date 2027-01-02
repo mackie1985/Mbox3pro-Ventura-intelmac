@@ -97,10 +97,10 @@ The installer keeps the setting in /var/db/mbox3d.conf as it was; uninstall.sh r
   Apple silicon: the kext is x86_64 only. The installer removes it there, `mbox3-engine on` refuses, and the daemon
   uses the normal path at once (no 30 s of load attempts) even with "engine 1" in the conf.
 
-### Latency trial (branch exp/kext-latency, kext 0.5.1d1; not measured on hardware yet)
+### Smaller margins (0.5.1d1 to 0.5.1, branch exp/kext-latency)
 
 At 44.1 kHz / buffer 64 the measured 322 is 2 x 64 + out offset 48 + in offset 64 + 82 (SYT offset, converters, cable).
-Defaults are those of 0.5.0; every limit below is a setting, so one build covers all steps:
+In the trial builds the defaults were those of 0.5.0; every limit below is a setting, so one build covers all steps:
 - Output offset 0 to 1024 (was 8 to 1024). Distance to the send position = buffer + out offset - the time CoreAudio and the
   app take: 32 to 48 frames in the short runs, 92 once in 69 minutes. The controller also reads a packet ahead of its
   cycle (assumed 1 to 2 cycles, not measured). A write that is already late is dropped instead of going out a lap later.
@@ -113,7 +113,7 @@ Defaults are those of 0.5.0; every limit below is a setting, so one build covers
 - A late receive callback could leave a time stamp behind that was read one ring (512 packets) later; it now skips packets
   already consumed.
 `sudo mbox3-engine tune 0 8 41 41 1 0` = out 0, in 8, a callback per packet (2 x buffer + 90, 218 at buffer 64);
-`sudo mbox3-engine tune default` = as 0.5.0.
+`sudo mbox3-engine tune default` = as 0.5.0 in the trial builds.
 
 Measured with 0.5.1d1 (44.1 kHz, buffer 64, a callback per packet): out 8 / in 16 gives 234 samples. Out 16 / in 16 (242 by
 calculation) recorded 5 minutes twice, with four input dropouts of 4 to 12 samples in one recording and none in the other.
@@ -126,3 +126,23 @@ Each dropout was the audio of one lap (80 ms) earlier: the packets had not been 
 - The report lists the last 16 late reads and writes with their time, in a fixed ring; the audio path does no logging.
 - Checked in a host simulation with the audio itself compared (late callbacks, missing packets, buffers 14 to 2048, separate
   threads). Not on the Mac yet.
+
+Measured with 0.5.1d2 (out 16 / in 16, 19 minutes of audio at buffer 64): 9 input reads were late, all saved, none patched.
+Three late output writes: two in CoreAudio's first cycle after a start (the Mac's log has the same overload, 483 frames
+late) and one 4 frames ahead of the send position while playing.
+
+0.5.1d2 with out 24 / in 16 gives 249 samples (four runs, 250 by calculation). In everyday use on the same Mac it has seemed
+stable so far.
+
+0.5.1 (package 0.5.1):
+- Defaults: out 24 / in 16, a receive callback per packet (`rx_every` 1). `sudo mbox3-engine tune 48 64` gives the margins of 0.5.0.
+- The send ring has 1280 slots (160 ms) instead of 640, so CoreAudio's buffer is 7056 frames at 44.1 kHz (7680 at 48, 14112 at
+  88.2, 15360 at 96). A write reaches up to 2 x the I/O buffer + the output offset ahead; with 640 slots an I/O buffer of 2048 at
+  44.1 / 48 kHz wrote over audio that had not been sent yet. Found in the host simulation, where 2048 now works at every rate.
+  4096 still does not fit at 44.1 / 48 kHz. Which sizes CoreAudio offers for this device has not been checked.
+- Late reads and writes in the first second after CoreAudio starts the engine are counted and listed apart.
+- Times in the report are read from the wall clock when the event happens. 0.5.1d2 worked back from the time of the
+  report and came out about 150 ms too early on the Mac: macOS had set its clock back by 140 ms in between.
+- A lap that begins while CoreAudio's start is being handled is counted (a window of microseconds in every lap; the second time
+  stamp would have come two laps after the first). Found by reading the code, never seen on the Mac.
+- Every write that is already late is dropped, also by more than 1/8 of a lap.

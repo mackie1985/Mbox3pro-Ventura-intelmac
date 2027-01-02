@@ -26,12 +26,13 @@ as an app (**Mbox3Mixer** in the Applications folder) or in a browser.
 - Clock-locked full duplex streaming, tested with Pro Tools and with system audio / a browser.
 - Small buffers: 64, 128 and 256 frames were tested without distortion in Pro Tools; 512 frames is the default of
   system audio. See [DESIGN.md](DESIGN.md) section 27 for how the 128-frame problem was solved.
-- Low latency. Kernel version (v0.5.0, Intel): round trip **322 samples (7.3 ms) at 44.1 kHz with a 64-frame buffer**, about 450
-  (10 ms) at 128; 336 at 48 kHz, 469 at 88.2 kHz and about 500 at 96 kHz (buffer 64). The daemon version (v0.4.1, and Apple Silicon)
+- Low latency. Kernel version (v0.5.1, Intel): round trip **249 samples (5.6 ms) at 44.1 kHz with a 64-frame buffer** (v0.5.0: 322).
+  The other rates were measured with v0.5.0 only: 336 at 48 kHz, 469 at 88.2 kHz and about 500 at 96 kHz (buffer 64); v0.5.1 should
+  give about 257, 325 and 344 there, which is calculated, not measured. The daemon version (v0.4.1, and Apple Silicon)
   measures about **1050 to 1070 samples (about 24 ms) at 44.1 kHz with a 128-frame buffer**. RTL Utility, on the test machine.
   - For comparison, a third-party test of Avid's own driver (Windows 7, 44.1 kHz) measured 225 samples (5.1 ms) at a 64-frame
     buffer and 356 samples (8.1 ms) at 128. Measurements so far: [docs/rtl-measurements.md](docs/rtl-measurements.md).
-  - The margins can be changed in `/var/db/mbox3d.conf`, see [Latency settings](#latency-settings).
+  - The margins can be changed, see [Latency settings](#latency-settings).
   - The control panel only sends settings; no audio goes through it, so opening, closing or replacing it does not change the latency.
 - A control panel, in the **Mbox3Mixer** app or at `http://127.0.0.1:47310/` in a browser:
   - output volumes (Out 1-8, headphones A/B) with stereo link,
@@ -143,7 +144,18 @@ scales the page, and closing the window quits the app. Audio keeps playing witho
 
 ### Latency settings
 
-The defaults need no settings file. To change them, put one setting per line in `/var/db/mbox3d.conf` and restart the daemon
+**Kernel version (Intel).** The margins are two numbers, output and input, in samples at 44.1 kHz. The defaults are 24 and 16. If you
+hear clicks, or have gaps in recordings, go back to the wider margins of v0.5.0 (72 samples more round trip at 44.1 kHz):
+
+```sh
+sudo mbox3-engine tune 48 64        # wider margins
+sudo mbox3-engine tune default      # back to 24 / 16
+```
+
+Close your audio apps first: the device goes away for about 10 seconds. The setting lasts until the Mac restarts. `sudo mbox3-engine status`
+shows the margins in use and how many reads and writes came late.
+
+**Daemon version.** The defaults need no settings file. To change them, put one setting per line in `/var/db/mbox3d.conf` and restart the daemon
 (`sudo launchctl kickstart -k system/com.mbox3pro.driver.daemon`):
 
 | setting | default | what it does |

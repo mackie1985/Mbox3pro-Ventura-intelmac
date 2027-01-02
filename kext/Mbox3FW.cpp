@@ -9,9 +9,9 @@
  *   - this kext runs the two isochronous DMA programs and is a CoreAudio device through IOAudioFamily, the way
  *     FireWire audio drivers were built on the Mac: CoreAudio's clip routine writes straight into the send packets.
  *
- * Output: the send ring has 640 slots (80 ms, one per bus cycle). At 44.1 kHz 441 of them carry 8 frames each
- * (blocking mode), so the sample buffer is one lap = 3528 frames and frame f always sits in the same slot.
- * 48 kHz: 480 data slots, 3840 frames; 88.2 / 96 kHz: the same packet pattern with 16 frames per packet (7056 / 7680).
+ * Output: the send ring has 1280 slots (160 ms, one per bus cycle). At 44.1 kHz 882 of them carry 8 frames each
+ * (blocking mode), so the sample buffer is one lap = 7056 frames and frame f always sits in the same slot.
+ * 48 kHz: 960 data slots, 7680 frames; 88.2 / 96 kHz: the same packet pattern with 16 frames per packet (14112 / 15360).
  * clipOutputSamples converts float to AM824 directly into those slots. After a slot has gone out its header is
  * rewritten for the next lap (data block counter, SYT) and its audio is set to silence.
  * Input: received packets are decoded in the receive callbacks into the input sample buffer, placed by the bus
@@ -49,27 +49,29 @@
 #include <sys/time.h>
 
 #define LOGP "Mbox3FW: "
-#define KEXT_STAGE "0.5.1d2 (latency trial 3; kernel audio engine, 44.1 to 96 kHz)"
+#define KEXT_STAGE "0.5.1 (kernel audio engine, 44.1 to 96 kHz)"
 
 /* ------------------------------------------------------------- geometry */
 
 enum {
     CH = 8,
     BLOCK_BYTES = 36,                 /* 8 PCM quadlets + 1 MIDI quadlet */
-    TX_SLOTS = 640,                   /* 80 ms of bus cycles */
+    /* 160 ms of bus cycles. CoreAudio's buffer is one lap, and a write reaches up to 2 x the I/O buffer + the output offset
+     * ahead: 640 slots (3528 frames at 44.1 kHz) were too few for an I/O buffer of 2048 at 44.1 / 48 kHz. */
+    TX_SLOTS = 1280,
     TX_NODATA_BYTES = 8,
     TX_CB_EVERY = 8,                  /* send completion report every 1 ms */
     RX_PACKETS = 512,                 /* 64 ms */
-    RX_CB_EVERY = 4,                  /* default: receive callback every 0.5 ms (setting rx_every: 1, 2 or 4) */
-    MAX_DATA_PER_LAP = 480,           /* 48 / 96 kHz */
-    MAX_NFRAMES = 480 * 16,           /* 96 kHz: the largest sample buffer */
+    RX_CB_EVERY = 1,                  /* default: a receive callback per packet (setting rx_every: 1, 2 or 4) */
+    MAX_DATA_PER_LAP = 960,           /* 48 / 96 kHz */
+    MAX_NFRAMES = 960 * 16,           /* 96 kHz: the largest sample buffer */
 };
 
 /* geometry of the current rate; changed only while the DMA is stopped (set_geometry) */
 static uint32_t RATE = 44100;
 static unsigned BPP = 8;              /* frames per data packet: 8 up to 48 kHz, 16 at 88.2 / 96 kHz */
-static unsigned DATA_PER_LAP = 441;   /* data packets per lap: 441 or 480 */
-static unsigned NFRAMES = 3528;       /* the sample buffer, one lap */
+static unsigned DATA_PER_LAP = 882;   /* data packets per lap: 882 or 960 */
+static unsigned NFRAMES = 7056;       /* the sample buffer, one lap */
 static unsigned TX_STRIDE = 304;      /* what the channel reserves per packet: 304 or 592 */
 static unsigned TX_DATA_BYTES = 296;  /* 8 + BPP x 36 */
 static unsigned RX_PAYLOAD = 512;     /* 512 or 1024, as the daemon reserves */
@@ -81,7 +83,7 @@ static void set_geometry(uint32_t rate)
 {
     RATE = rate;
     BPP = rate > 48000 ? 16 : 8;
-    DATA_PER_LAP = rate * 8 / (100 * BPP);
+    DATA_PER_LAP = rate * (TX_SLOTS / 80) / (100 * BPP);
     NFRAMES = DATA_PER_LAP * BPP;
     TX_STRIDE = BPP == 16 ? 592 : 304;
     TX_DATA_BYTES = 8 + BPP * BLOCK_BYTES;
@@ -101,8 +103,8 @@ static uint32_t data_before(unsigned s) { return (uint32_t)((uint64_t)s * RATE /
 
 /* 0.6.0d3 measured 522 frames round trip at buffer 128 with offsets 88/96: 2 x 128 + 88 + 96 + 82, so the
    device's own part (SYT presentation, converters, cable) is about 82 frames; it is reported as the two latencies. */
-static int gOutOffset = 48;           /* frames CoreAudio keeps ahead of the send position */
-static int gInOffset = 64;            /* frames CoreAudio keeps behind the receive position */
+static int gOutOffset = 24;           /* frames CoreAudio keeps ahead of the send position */
+static int gInOffset = 16;            /* frames CoreAudio keeps behind the receive position */
 static int gOutLatency = 41;          /* reported: SYT presentation offset + DA converter (measured, split evenly) */
 static int gInLatency = 41;           /* reported: AD converter (measured, split evenly) */
 /* the four values above are frames at 44.1 kHz; other rates use the same time (scaled with the rate) */
@@ -120,7 +122,7 @@ static UInt32 lat_at_rate(int v, int def, UInt32 half)
 }
 static UInt32 out_latency_now(void) { return lat_at_rate(gOutLatency, 41, dev_part() / 2); }
 static UInt32 in_latency_now(void) { return lat_at_rate(gInLatency, 41, dev_part() - dev_part() / 2); }
-/* latency trial: both are read when the engine starts */
+/* both are read when the engine starts */
 static int gRxEvery = RX_CB_EVERY;    /* packets per receive callback: 4, 2 or 1; fewer = received audio is there sooner */
 static int gSytCycles = 0;            /* SYT presentation offset in bus cycles, 1..10; 0 = what the daemon asks for (6) */
 static volatile uint32_t gReqRate;    /* the rate CoreAudio last asked for (0 = none); the daemon follows it */
@@ -133,8 +135,9 @@ struct CbGroup { EngineState *e; unsigned first; };   /* one per callback DCL: w
 /* the latest late reads and writes, for matching with the Mac's own log: a fixed ring, written without locks or logging */
 enum { EVENTS = 16, EV_IN = 1, EV_OUT = 2 };
 struct LateEvent {
-    volatile uint64_t ns;             /* uptime; written last, 0 while the entry is being filled */
-    int32_t kind, frames;             /* frames: EV_IN = the margin (negative), EV_OUT = frames ahead of the send position */
+    volatile uint64_t wallUs;         /* wall clock, us since 1970; written last, 0 while the entry is being filled */
+    int32_t kind, start;              /* start: within a second of CoreAudio starting the engine */
+    int32_t frames;                   /* frames: EV_IN = the margin (negative), EV_OUT = frames ahead of the send position */
     uint32_t missing;                 /* EV_IN: frames still missing after taking packets in */
     uint32_t sinceCbUs;               /* EV_IN: time since the last receive callback */
 };
@@ -196,7 +199,9 @@ struct EngineState {
     volatile uint64_t clipLow[3];     /* output writes closer to the send position than 8 / 16 / 32 frames (44.1 kHz time) */
     volatile uint64_t inLow[3];       /* input reads closer to the last received frame than 8 / 16 / 32 frames */
     volatile uint64_t txCbGapMaxNs, rxCbGapMaxNs, txCbLast, rxCbLast;
-    volatile uint64_t txCbGapAt, rxCbGapAt;   /* uptime (ns) at the end of the longest gap */
+    volatile uint64_t txCbGapAt, rxCbGapAt;   /* wall clock (us since 1970) at the end of the longest gap */
+    volatile uint64_t startNs;        /* uptime when CoreAudio last started the engine; 0 = not yet */
+    volatile uint64_t clipStart, inStart;     /* late writes / reads within a second of such a start, counted apart */
     LateEvent ev[EVENTS];
     volatile uint32_t evN;            /* events so far; entry = number % EVENTS */
     volatile uint32_t lastTxTs, lastRxTs;   /* raw, for checking the time stamp format */
@@ -220,17 +225,31 @@ static uint64_t now_ns(void)
     return ns;
 }
 
-static void note_late(EngineState *e, int kind, int64_t frames, uint32_t missing, uint32_t sinceCbUs)
+/* Wall clock, us since 1970, read when the event happens: macOS steers it and also sets it in steps (one of -140 ms was
+ * seen), so 0.5.1d2, which worked back from the time of the report, gave times up to 150 ms off. Only used for late
+ * reads and writes and new longest gaps, never in every callback. */
+static uint64_t wall_us(void)
+{
+    struct timeval tv;
+    microtime(&tv);
+    return (uint64_t)tv.tv_sec * 1000000 + (uint64_t)tv.tv_usec;
+}
+
+/* CoreAudio's first cycles after a start can be late by a whole buffer or more; that says nothing about the margins */
+static inline bool just_started(EngineState *e, uint64_t ns) { return e->startNs && ns - e->startNs < 1000000000ull; }
+
+static void note_late(EngineState *e, int kind, int64_t frames, uint32_t missing, uint32_t sinceCbUs, bool start)
 {
     LateEvent *v = &e->ev[__sync_fetch_and_add(&e->evN, 1u) % EVENTS];
-    v->ns = 0;
+    v->wallUs = 0;
     __sync_synchronize();
     v->kind = kind;
+    v->start = start;
     v->frames = (int32_t)(frames < -1000000 ? -1000000 : frames);
     v->missing = missing;
     v->sinceCbUs = sinceCbUs;
     __sync_synchronize();
-    v->ns = now_ns();
+    v->wallUs = wall_us();
 }
 
 static inline void put32(uint8_t *p, uint32_t v) { OSWriteBigInt32(p, 0, v); }
@@ -339,7 +358,7 @@ static void tx_callback(void *refcon)
      * the callback, is not exported on macOS 13; update() is virtual, so it needs no import) */
     for (unsigned j = g->first; j < g->first + TX_CB_EVERY; j++) e->txDcl[j]->update();
     uint64_t t = now_ns();
-    if (e->txCbLast && t - e->txCbLast > e->txCbGapMaxNs) { e->txCbGapMaxNs = t - e->txCbLast; e->txCbGapAt = t; }
+    if (e->txCbLast && t - e->txCbLast > e->txCbGapMaxNs) { e->txCbGapMaxNs = t - e->txCbLast; e->txCbGapAt = wall_us(); }
     e->txCbLast = t;
     for (;;) {
         unsigned s = e->txNext;
@@ -367,8 +386,9 @@ static void tx_callback(void *refcon)
             IOSimpleLockLock(gTlLock);
             e->lastLapTimeNs = tns;
             e->haveLapTime = 1;
+            const int running = gRunning;   /* under the lock: see performAudioEngineStart */
             IOSimpleLockUnlock(gTlLock);
-            if (gRunning && gEngine) {
+            if (running && gEngine) {
                 AbsoluteTime at;
                 nanoseconds_to_absolutetime(tns, &at);
                 ((IOAudioEngine *)gEngine)->takeTimeStamp(true, &at);
@@ -472,6 +492,7 @@ static unsigned rx_take_in(EngineState *e, unsigned most)
                         if (a > e->rxOffMax) e->rxOffMax = a;
                         if (a > 2 * (int64_t)BPP) {
                             if (++e->rxOffCount >= 16) {
+                                if (expect > e->inPos) in_silence(e->inPos, expect - e->inPos);   /* lost packets: no old audio */
                                 e->inPos = expect; e->rxRetime++; e->rxOffCount = 0;
                                 e->rxCalN = 0; e->rxCalSum = 0;   /* and centre it again */
                             }
@@ -515,7 +536,7 @@ static void rx_callback(void *refcon)
     for (unsigned j = g->first; j < g->first + e->rxEvery; j++)
         if (*(volatile uint32_t *)(e->rxBuf + (size_t)j * RX_STRIDE) == FILL_PATTERN) e->rxTs[j] = 0xffffffffu;
     uint64_t t = now_ns();
-    if (e->rxCbLast && t - e->rxCbLast > e->rxCbGapMaxNs) { e->rxCbGapMaxNs = t - e->rxCbLast; e->rxCbGapAt = t; }
+    if (e->rxCbLast && t - e->rxCbLast > e->rxCbGapMaxNs) { e->rxCbGapMaxNs = t - e->rxCbLast; e->rxCbGapAt = wall_us(); }
     e->rxCbLast = t;
     /* a few packets at a time, so a read that waits for the flag gets it soon */
     unsigned n = 4, total = 0;
@@ -613,18 +634,27 @@ IOReturn com_mbox3pro_Engine::performAudioEngineStart(void)
 {
     EngineState *e = gE;
     if (!e) return kIOReturnNotReady;
-    IOSimpleLockLock(gTlLock);
-    int have = e->haveLapTime;
-    uint64_t tns = e->lastLapTimeNs;
-    IOSimpleLockUnlock(gTlLock);
-    if (have) {
-        AbsoluteTime at;
-        nanoseconds_to_absolutetime(tns, &at);
-        takeTimeStamp(false, &at);    /* frame 0 of the lap now running went out at that time */
-    } else {
-        takeTimeStamp(false);
+    /* Frame 0 of the lap now running went out at lastLapTimeNs: CoreAudio's first time stamp. A lap that begins between
+     * that stamp and gRunning = 1 would not be counted (one interval of two laps), so look again. */
+    e->startNs = now_ns();
+    for (;;) {
+        IOSimpleLockLock(gTlLock);
+        const int have = e->haveLapTime;
+        const uint64_t tns = e->lastLapTimeNs;
+        IOSimpleLockUnlock(gTlLock);
+        if (have) {
+            AbsoluteTime at;
+            nanoseconds_to_absolutetime(tns, &at);
+            takeTimeStamp(false, &at);
+        } else {
+            takeTimeStamp(false);
+        }
+        IOSimpleLockLock(gTlLock);
+        const bool same = have == e->haveLapTime && tns == e->lastLapTimeNs;
+        if (same) gRunning = 1;
+        IOSimpleLockUnlock(gTlLock);
+        if (same) break;
     }
-    gRunning = 1;
     IOLog(LOGP "engine started by CoreAudio\n");
     return kIOReturnSuccess;
 }
@@ -669,13 +699,18 @@ IOReturn com_mbox3pro_Engine::clipOutputSamples(const void *mixBuf, void *sample
     {   /* how far ahead of the send position this lands */
         int64_t now = (int64_t)(current_frame(e) % NFRAMES);
         int64_t ahead = ((int64_t)first - now + NFRAMES) % NFRAMES;
-        if (ahead > NFRAMES - NFRAMES / 4) { ahead -= NFRAMES; e->clipLate++; }   /* up to 3/4 of a lap ahead: large buffers */
-        if (ahead < e->clipAheadMin) e->clipAheadMin = ahead;
-        count_low(e->clipLow, ahead);
-        if (ahead < (int64_t)at_rate(16)) note_late(e, EV_OUT, ahead, 0, 0);   /* the controller may have read that packet already */
-        /* written now they would go out one lap (80 ms) later; the bound keeps very large buffers, whose distance wraps
-         * past half a lap, out of this */
-        if (ahead < 0 && ahead > -(int64_t)(NFRAMES / 8)) gone = (UInt32)-ahead;
+        if (ahead > NFRAMES - NFRAMES / 4) ahead -= NFRAMES;   /* late; else up to 3/4 of a lap ahead (large buffers) */
+        const bool start = just_started(e, now_ns());
+        if (start) {
+            if (ahead < 0) e->clipStart++;
+        } else {
+            if (ahead < 0) e->clipLate++;
+            if (ahead < e->clipAheadMin) e->clipAheadMin = ahead;
+            count_low(e->clipLow, ahead);
+        }
+        if (ahead < (int64_t)at_rate(16)) note_late(e, EV_OUT, ahead, 0, 0, start);   /* the controller may have read that packet already */
+        /* written now they would go out one lap (160 ms) later */
+        if (ahead < 0) gone = (UInt32)-ahead;
     }
     for (UInt32 i = gone; i < n; i++) {
         uint32_t f = first + i;
@@ -700,7 +735,7 @@ static bool input_margin(EngineState *e, uint32_t end, int64_t *margin)
     return true;
 }
 
-/* The last `missing` frames of a read are not there: the buffer still holds the audio of one lap (80 ms) ago. Fade the
+/* The last `missing` frames of a read are not there: the buffer still holds the audio of one lap (160 ms) ago. Fade the
  * last good frame out into silence instead, and fade the next read in. Integer only, converted like the rest. */
 static void patch_gap(EngineState *e, const int32_t *src, Float32 *dst, UInt32 first, UInt32 n, UInt32 missing)
 {
@@ -744,10 +779,13 @@ IOReturn com_mbox3pro_Engine::convertInputSamples(const void *sampleBuf, void *d
     if (e) {
         e->convCalls++;
         if (input_margin(e, first + n, &margin)) {
-            if (margin < e->inMarginMin) e->inMarginMin = margin;
-            count_low(e->inLow, margin);
+            const bool start = just_started(e, now_ns());
+            if (!start) {
+                if (margin < e->inMarginMin) e->inMarginMin = margin;
+                count_low(e->inLow, margin);
+            }
             if (margin < 0) {
-                e->inLate++;
+                if (start) e->inStart++; else e->inLate++;
                 const int64_t behind = margin;
                 const uint64_t cb = e->rxCbLast, t = now_ns();
                 /* the callback is late, but the packets may be in memory: take them in now. Not before the input place is
@@ -760,12 +798,11 @@ IOReturn com_mbox3pro_Engine::convertInputSamples(const void *sampleBuf, void *d
                 }
                 if (margin < 0) {
                     missing = -margin < (int64_t)n ? (UInt32)-margin : n;
-                    e->inPatched++;
-                    e->inPatchedFrames += missing;
-                } else {
+                    if (!start) { e->inPatched++; e->inPatchedFrames += missing; }
+                } else if (!start) {
                     e->inSaved++;
                 }
-                note_late(e, EV_IN, behind, missing, t > cb ? (uint32_t)((t - cb) / 1000) : 0u);
+                note_late(e, EV_IN, behind, missing, t > cb ? (uint32_t)((t - cb) / 1000) : 0u, start);
             }
         }
     }
@@ -1110,34 +1147,30 @@ static int sysctl_report SYSCTL_HANDLER_ARGS
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "margins under 8 / 16 / 32 frames (at 44.1 kHz): output writes %llu / %llu / %llu, input reads %llu / %llu / %llu\n",
                       (unsigned long long)e->clipLow[0], (unsigned long long)e->clipLow[1], (unsigned long long)e->clipLow[2],
                       (unsigned long long)e->inLow[0], (unsigned long long)e->inLow[1], (unsigned long long)e->inLow[2]);
-        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "latency trial: receive callback every %u packets, SYT +%u cycles\n", e->rxEvery, (unsigned)e->sytLatency);
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "receive callback every %u packets, SYT +%u cycles\n", e->rxEvery, (unsigned)e->sytLatency);
         n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "input place against the arrival cycle: largest difference %lld frames, set again %llu times\n",
                       (long long)e->rxOffMax, (unsigned long long)e->rxRetime);
-        {   /* wall clock = now - age; an engine run does not outlive the Mac's sleep, so the uptime clock is enough.
-             * "  @" + seconds since 1970: mbox3-engine turns it into local time. */
-            struct timeval tv;
-            microtime(&tv);
-            const uint64_t up = now_ns(), wall = (uint64_t)tv.tv_sec * 1000000ull + (uint64_t)tv.tv_usec;
-            #define WALL_US(ns) (wall - (up > (ns) ? (up - (ns)) / 1000 : 0))
+        n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "in the first second after a start of CoreAudio (not in the counts above): %llu late writes, %llu late reads\n",
+                      (unsigned long long)e->clipStart, (unsigned long long)e->inStart);
+        {   /* "  @" + seconds since 1970: mbox3-engine turns it into local time */
             n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "longest callback gaps:\n");
-            if (e->txCbGapAt) { uint64_t w = WALL_US(e->txCbGapAt); n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u send %llu us\n", (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (unsigned long long)(e->txCbGapMaxNs / 1000)); }
-            if (e->rxCbGapAt) { uint64_t w = WALL_US(e->rxCbGapAt); n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u receive %llu us\n", (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (unsigned long long)(e->rxCbGapMaxNs / 1000)); }
+            if (e->txCbGapAt) { uint64_t w = e->txCbGapAt; n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u send %llu us\n", (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (unsigned long long)(e->txCbGapMaxNs / 1000)); }
+            if (e->rxCbGapAt) { uint64_t w = e->rxCbGapAt; n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u receive %llu us\n", (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (unsigned long long)(e->rxCbGapMaxNs / 1000)); }
             const uint32_t total = e->evN, show = total < EVENTS ? total : (uint32_t)EVENTS;
             n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "late reads and writes: %u, the last %u:\n", (unsigned)total, (unsigned)show);
             for (uint32_t k = total - show; k != total; k++) {
                 const LateEvent *v = &e->ev[k % EVENTS];
-                const uint64_t ns = v->ns;
-                if (!ns) continue;    /* being written right now */
-                const uint64_t w = WALL_US(ns);
+                const uint64_t w = v->wallUs;
+                if (!w) continue;     /* being written right now */
+                const char *st = v->start ? " (CoreAudio just started)" : "";
                 if (v->kind == EV_OUT)
-                    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u output write only %d frames ahead\n",
-                                  (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (int)v->frames);
+                    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u output write only %d frames ahead%s\n",
+                                  (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (int)v->frames, st);
                 else
-                    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u input read %d frames early, %s (%u missing); last receive callback %u us before\n",
+                    n += snprintf(buf + n, (size_t)(REPORT_BYTES - n), "  @%llu.%03u input read %d frames early, %s (%u missing); last receive callback %u us before%s\n",
                                   (unsigned long long)(w / 1000000), (unsigned)(w / 1000 % 1000), (int)-v->frames,
-                                  v->missing ? "patched" : "saved", (unsigned)v->missing, (unsigned)v->sinceCbUs);
+                                  v->missing ? "patched" : "saved", (unsigned)v->missing, (unsigned)v->sinceCbUs, st);
             }
-            #undef WALL_US
         }
         UInt32 ct = 0;
         e->ctl->getCycleTime(ct);
@@ -1165,7 +1198,7 @@ static int sysctl_reset SYSCTL_HANDLER_ARGS
     if (v && e) {
         e->txLate = 0; e->rxDbcErr = 0; e->clipLate = 0; e->clipAheadMin = INT64_MAX;
         e->inLate = 0; e->inSaved = 0; e->inPatched = 0; e->inPatchedFrames = 0; e->inMarginMin = INT64_MAX; e->rxOffMax = 0; e->rxRetime = 0;
-        e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0; e->txCbGapAt = 0; e->rxCbGapAt = 0; e->evN = 0;
+        e->txCbGapMaxNs = 0; e->rxCbGapMaxNs = 0; e->txCbGapAt = 0; e->rxCbGapAt = 0; e->evN = 0; e->clipStart = 0; e->inStart = 0;
         for (unsigned i = 0; i < 3; i++) { e->clipLow[i] = 0; e->inLow[i] = 0; }
     }
     return 0;

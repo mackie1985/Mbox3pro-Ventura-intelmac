@@ -11,7 +11,8 @@
 #                                             44.1 kHz; RXEVERY = packets per receive callback (4, 2 or 1), SYT =
 #                                             presentation offset in bus cycles (1 to 10, 0 = default); they last
 #                                             until the kext is unloaded or the Mac restarts
-#   sudo mbox3-engine tune default            all of them back to the installed defaults
+#   sudo mbox3-engine tune default            all of them back to the installed defaults (24 16 41 41 1 0)
+#   sudo mbox3-engine tune 48 64              the wider margins of v0.5.0, 72 samples more round trip: try it if you hear clicks
 # The daemon loads the kext itself in kernel engine mode. A new kext build has to be allowed once in System Settings >
 # Privacy & Security and the Mac restarted; until then the daemon uses the normal path.
 set -u
@@ -62,8 +63,8 @@ status|report)
   status
   ;;
 tune)
-  [ "${2:-}" = default ] && set -- tune 48 64 41 41 4 0
-  [ $# -ge 3 ] || { echo "usage: sudo mbox3-engine tune OUT IN [OUTLAT INLAT [RXEVERY SYT]]   (defaults: 48 64 41 41 4 0, frames at 44.1 kHz)"; exit 1; }
+  [ "${2:-}" = default ] && set -- tune 24 16 41 41 1 0
+  [ $# -ge 3 ] || { echo "usage: sudo mbox3-engine tune OUT IN [OUTLAT INLAT [RXEVERY SYT]]   (defaults: 24 16 41 41 1 0, frames at 44.1 kHz)"; exit 1; }
   sysctl -n debug.mbox3fw.report >/dev/null 2>&1 || { echo "Mbox3FW is not loaded: run 'sudo mbox3-engine on' first"; exit 1; }
   sysctl -w debug.mbox3fw.out_offset="$2" debug.mbox3fw.in_offset="$3" || exit 1
   if [ $# -ge 5 ]; then sysctl -w debug.mbox3fw.out_latency="$4" debug.mbox3fw.in_latency="$5" || exit 1; fi
@@ -73,5 +74,5 @@ tune)
   status
   ;;
 *)
-  sed -n '5,18p' "$0"; exit 1 ;;
+  sed -n '5,17p' "$0"; exit 1 ;;
 esac

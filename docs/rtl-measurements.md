@@ -48,6 +48,19 @@ Before 0.7.0d4 the input place was set from one packet, so it could differ by up
 measured 598 instead of about 500). Since 0.7.0d4 the same value comes back after every restart. v0.5.0's kext is 0.7.0d6 with the
 devices renamed and the version set to 0.5.0.
 
+## Kernel version, smaller margins (v0.5.1, Intel)
+
+Same machine and cable, RTL Utility, December 2026 and January 2027, 44.1 kHz, buffer 64. "Calculated" is 2 x buffer + out offset +
+in offset + 82. v0.5.1's defaults are offsets 24 / 16 with a receive callback per packet.
+
+| Build | Offsets | Measured RTL | Calculated |
+|---|---|---|---|
+| kext 0.5.0 | 8 / 32 | 249, 249, 249 | 250 |
+| kext 0.5.1d1 | 8 / 16 | 234, 234, 234 | 234 |
+| kext 0.5.1d2 | 24 / 16 | 249, 249, 249, 249 | 250 |
+
+v0.5.1 itself, which also has a longer send ring, and the other rates and buffer sizes have not been measured with these margins yet.
+
 ## Adding a measurement
 
 Please open an issue with one row in this format, plus:
